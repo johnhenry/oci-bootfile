@@ -1,0 +1,204 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # alpine:3.23, the multi-architecture index, pinned by digest
+  ALPINE_REF: docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+
+jobs:
+  check:
+    name: typecheck and unit tests (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+
+  boot-x86_64:
+    name: boot proof, x86-64 (QEMU and OVMF)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-audit --no-fund
+
+      - name: install QEMU, OVMF and checking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf skopeo gdisk mtools dosfstools jq file
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+          ls -l /dev/kvm || echo "no /dev/kvm: QEMU will use software emulation"
+          dpkg-query -W qemu-system-x86 ovmf skopeo | tee -a "$GITHUB_STEP_SUMMARY"
+          ls /usr/share/OVMF
+
+      - name: cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/debian/debs
+          key: debs-amd64-${{ hashFiles('ci/packages.tsv') }}
+
+      - name: fetch the pinned kernel, boot loader and busybox (Debian snapshot, sha256 checked)
+        run: |
+          mkdir -p .cache/debian/debs
+          ci/fetch-packages.sh amd64 .cache/debian
+          K=$(ls .cache/debian/linux-image-*/boot/vmlinuz-*)
+          echo "KERNEL=$PWD/$K" >> "$GITHUB_ENV"
+          echo "KCONFIG=$PWD/$(ls .cache/debian/linux-image-*/boot/config-*)" >> "$GITHUB_ENV"
+          echo "LOADER=$PWD/.cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootx64.efi" >> "$GITHUB_ENV"
+          echo "BUSYBOX=$PWD/.cache/debian/busybox-static/usr/bin/busybox" >> "$GITHUB_ENV"
+          mkdir -p logs
+          file "$K" .cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootx64.efi .cache/debian/busybox-static/usr/bin/busybox | tee logs/files.txt
+
+      - name: what the kernel config says about the drivers and the command line
+        run: |
+          grep -E '^(CONFIG_EFI_STUB|CONFIG_BLK_DEV_INITRD|CONFIG_RD_GZIP|CONFIG_DEVTMPFS|CONFIG_SERIAL_8250_CONSOLE|CONFIG_CMDLINE_BOOL|CONFIG_CMDLINE|CONFIG_CMDLINE_OVERRIDE|CONFIG_VIRTIO_NET|CONFIG_E1000|CONFIG_E1000E|CONFIG_VIRTIO_PCI|CONFIG_VIRTIO_BLK|CONFIG_ATA_PIIX|CONFIG_ATA_GENERIC|CONFIG_SATA_AHCI|CONFIG_NVME_CORE|CONFIG_USB_STORAGE|CONFIG_FB_EFI|CONFIG_NET_FAILOVER)[= ]' "$KCONFIG" | tee logs/kernel-config.txt
+          grep -E 'CONFIG_CMDLINE' "$KCONFIG" | tee -a logs/kernel-config.txt || true
+          { echo '### kernel configuration (Debian linux-image, amd64)'; echo '```'; cat logs/kernel-config.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: the image (alpine, by digest) as an OCI layout and as a saved archive
+        run: |
+          mkdir -p work
+          skopeo copy --override-os linux --override-arch amd64 "docker://$ALPINE_REF" oci:work/alpine-oci:3.23
+          skopeo copy --override-os linux --override-arch amd64 "docker://$ALPINE_REF" docker-archive:work/alpine.tar:alpine:3.23
+          ls -l work work/alpine-oci
+          tar -tf work/alpine.tar | head
+
+      - name: unit tests are in the check job; here, build the disk for case (a) with the CLI and check it with independent Linux tools
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
+            --console ttyS0,115200 --plan \
+            --command '["sh","-c","echo BOOTFILE-PROOF $(cat /etc/alpine-release); cat /proc/1/comm"]' \
+            -o work/a.img 2> logs/a-build.txt || { cat logs/a-build.txt; exit 1; }
+          cat logs/a-build.txt
+          sgdisk -v work/a.img | tee logs/a-sgdisk.txt
+          sgdisk -p work/a.img
+          start=$(sgdisk -i 1 work/a.img | sed -n 's/^First sector: \([0-9]*\).*/\1/p')
+          count=$(sgdisk -i 1 work/a.img | sed -n 's/^Partition size: \([0-9]*\) sectors.*/\1/p')
+          dd if=work/a.img of=work/a-esp.img bs=512 skip="$start" count="$count" status=none
+          fsck.fat -n -v work/a-esp.img | tee logs/a-fsck.txt
+          mdir -s -i work/a-esp.img :: | tee logs/a-mdir.txt
+          mcopy -i work/a-esp.img ::/loader/entries/bootfile.conf - | tee logs/a-entry.txt
+          mcopy -i work/a-esp.img ::/initrd.img work/a-initrd.gz
+          zcat work/a-initrd.gz | cpio -it 2>&1 | head -30 | tee logs/a-cpio.txt
+
+      - name: "case (a): loader method, busybox init (the default)"
+        if: ${{ !cancelled() }}
+        run: |
+          rc=0; ci/qemu-boot.sh x86_64 work/a.img logs/a.log 420 || rc=$?
+          ci/expect.sh logs/a.log 'BOOTFILE-PROOF [0-9]+\.[0-9]+' '^init$' 'powering off' 'Power down|reboot: Power down'
+          test "$rc" = 0
+
+      - name: "case (b): no helper, the image's program is the kernel's init"
+        if: ${{ !cancelled() }}
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --arch x86_64 \
+            --console ttyS0,115200 --extra-cmdline 'panic=-1' \
+            --command '["/bin/busybox","sh","-c","echo BOOTFILE-DIRECT; echo proc-entries=$(ls /proc | wc -l); echo dev-entries=$(ls /dev | wc -l); echo uid=$(id -u)"]' \
+            -o work/b.img 2> logs/b-build.txt
+          cat logs/b-build.txt
+          rc=0; ci/qemu-boot.sh x86_64 work/b.img logs/b.log 300 -no-reboot || rc=$?
+          ci/expect.sh logs/b.log '^BOOTFILE-DIRECT' 'proc-entries=0' 'uid=0' 'Attempted to kill init'
+
+      - name: "case (c): awkward arguments and environment values arrive byte for byte (image read from a saved archive)"
+        if: ${{ !cancelled() }}
+        run: |
+          A1=$'two  words'
+          A2=$'it\'s "quoted" $HOME `id` ; | & > < * ? \\ end'
+          A3=$'line1\nline2\n'
+          A4=''
+          A5='-n'
+          A6=$'ü 日本 🙂'
+          ENVV=$'AWK=sp ace\'s "q" $X `y` ;\nnewline \\ ü'
+          SCRIPT='echo BOOTFILE-QUOTE-BEGIN; for a in "$@"; do printf "%s" "$a" | od -An -v -tx1 | tr -d " \n"; echo "|"; done; printf "%s" "$AWK" | od -An -v -tx1 | tr -d " \n"; echo "|ENV"; echo BOOTFILE-QUOTE-END'
+          CMD=$(jq -cn --arg s "$SCRIPT" --arg a1 "$A1" --arg a2 "$A2" --arg a3 "$A3" --arg a4 "$A4" --arg a5 "$A5" --arg a6 "$A6" '["/bin/sh","-c",$s,"name",$a1,$a2,$a3,$a4,$a5,$a6]')
+          node src/node/cli.ts work/alpine.tar --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
+            --console ttyS0,115200 --command "$CMD" --env "$ENVV" -o work/c.img 2> logs/c-build.txt
+          cat logs/c-build.txt
+          hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+          { for a in "$A1" "$A2" "$A3" "$A4" "$A5" "$A6"; do echo "$(hex "$a")|"; done; echo "$(hex "${ENVV#AWK=}")|ENV"; } > work/c-expected.txt
+          cat work/c-expected.txt
+          rc=0; ci/qemu-boot.sh x86_64 work/c.img logs/c.log 420 || rc=$?
+          tr -d '\r' < logs/c.log | sed -n '/^BOOTFILE-QUOTE-BEGIN/,/^BOOTFILE-QUOTE-END/p' | sed '1d;$d' > work/c-got.txt
+          diff -u work/c-expected.txt work/c-got.txt && echo "EVIDENCE: all 7 values identical ($(wc -l < work/c-got.txt) lines)" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$rc" = 0
+
+      - name: "case (d): a non-root user and a working directory"
+        if: ${{ !cancelled() }}
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
+            --console ttyS0,115200 --user guest --workdir /tmp/wd \
+            --command '["sh","-c","echo BOOTFILE-USER uid=$(id -u) gid=$(id -g) pwd=$(pwd) home=$HOME"]' \
+            -o work/d.img 2> logs/d-build.txt
+          cat logs/d-build.txt
+          rc=0; ci/qemu-boot.sh x86_64 work/d.img logs/d.log 420 || rc=$?
+          ci/expect.sh logs/d.log 'BOOTFILE-USER uid=405 gid=100 pwd=/tmp/wd' 'powering off'
+          test "$rc" = 0
+
+      - name: "case (e): DHCP with QEMU user networking, decided by what the kernel config says"
+        if: ${{ !cancelled() }}
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
+            --console ttyS0,115200 \
+            --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-END"]' \
+            -o work/e.img 2> logs/e-build.txt
+          status=0
+          for model in e1000 virtio-net-pci; do
+            case $model in e1000) sym=CONFIG_E1000;; virtio-net-pci) sym=CONFIG_VIRTIO_NET;; esac
+            setting=$(grep -E "^$sym=" "$KCONFIG" || echo "$sym is not set")
+            echo "== model $model: kernel says: $setting"
+            rc=0; ci/qemu-boot.sh x86_64 work/e.img "logs/e-$model.log" 420 -nic "user,model=$model" || rc=$?
+            if [ "$setting" = "$sym=y" ]; then
+              ci/expect.sh "logs/e-$model.log" 'asking for an address on' 'inet 10\.0\.2\.15' 'nameserver' || status=1
+            else
+              ci/expect.sh "logs/e-$model.log" 'no network interface found \(the kernel needs the driver' '!inet 10\.0\.2\.15' || status=1
+            fi
+          done
+          exit $status
+
+      - name: "case (f): method stub, the kernel itself as the boot file"
+        if: ${{ !cancelled() }}
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --busybox "$BUSYBOX" --arch x86_64 --method stub \
+            --console ttyS0,115200 \
+            --command '["sh","-c","echo BOOTFILE-PROOF-STUB"]' -o work/f.img 2> logs/f-build.txt
+          cat logs/f-build.txt
+          { echo "kernel built-in command line settings:"; grep -E '^(CONFIG_CMDLINE_BOOL|CONFIG_CMDLINE=|CONFIG_CMDLINE_OVERRIDE|# CONFIG_CMDLINE)' "$KCONFIG" || echo "(none)"; } | tee logs/f-cmdline-config.txt
+          rc=0; ci/qemu-boot.sh x86_64 work/f.img logs/f.log 150 -no-reboot || rc=$?
+          echo "---- serial log of the stub boot ----"; tr -d '\r' < logs/f.log | tail -n 40
+          # the stock kernel has no built-in command line: the stub is given none, so it has no initrd= and no console=. Record what is seen.
+          ci/expect.sh logs/f.log '!BOOTFILE-PROOF-STUB'
+
+      - name: collect the serial logs
+        if: ${{ always() }}
+        run: ls -l logs
+
+      - name: upload the serial logs and build outputs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-x86_64-logs
+          path: |
+            logs/
+            work/c-expected.txt
+            work/c-got.txt
+          if-no-files-found: warn
