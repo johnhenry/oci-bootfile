@@ -231,7 +231,7 @@ export function planFat(root: FatDirNode, o: FatOptions): FatLayout {
     const names = [...node.children.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const seen = new Set<string>();
     const taken = new Set<string>();
-    const dp: DirPlan = { path, parent, rows: [], entryCount: parent ? 2 : 0, clusters: 0, first: 0 };
+    const dp: DirPlan = { path, parent, rows: [], entryCount: parent ? 2 : label !== "" ? 1 : 0, clusters: 0, first: 0 };
     dirs.push(dp);
     for (const name of names) {
       const key = name.toUpperCase();
@@ -312,6 +312,12 @@ export function planFat(root: FatDirNode, o: FatOptions): FatLayout {
       put32(out, at + 28, fsize);
       at += 32;
     };
+    if (!d.parent && label !== "") {
+      // the volume label is also an entry of the root directory (attribute 0x08); a checker such as fsck.fat reports a label that is only in the boot sector
+      const l = new Uint8Array(11).fill(0x20);
+      l.set(new TextEncoder().encode(label));
+      entry(l, 0x08, 0, 0);
+    }
     if (d.parent) {
       const dot = new Uint8Array(11).fill(0x20);
       dot[0] = 0x2e;

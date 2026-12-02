@@ -108,22 +108,37 @@ describe("FAT writer: a volume the independent reader accepts", () => {
     const cb = l.clusterBytes;
     const at = (c: number): number => l.dataStartSector * 512 + (c - 2) * cb;
     const root = at(2);
-    // root: one entry "EFI" (an exact 8.3 name: no long-name entry before it)
-    expect(new TextDecoder().decode(v.subarray(root, root + 11))).toBe("EFI        ");
-    expect(v[root + 11]).toBe(0x10);
-    expect(v[root + 32]).toBe(0); // the end of the directory
-    const efi = v[root + 26]! | (v[root + 27]! << 8);
+    // root: the volume label entry (attribute 0x08, no cluster, no size), then one entry "EFI" (an exact 8.3 name: no long-name entry before it).
+    // fsck.fat (dosfstools) reports a label that is only in the boot sector, which is how this entry came to be written.
+    expect(new TextDecoder().decode(v.subarray(root, root + 11))).toBe("BOOTFILE   ");
+    expect([v[root + 11], v[root + 26], v[root + 27], v[root + 28]]).toEqual([0x08, 0, 0, 0]);
+    expect(new TextDecoder().decode(v.subarray(root + 32, root + 43))).toBe("EFI        ");
+    expect(v[root + 32 + 11]).toBe(0x10);
+    expect(v[root + 64]).toBe(0); // the end of the directory
+    const efi = v[root + 32 + 26]! | (v[root + 32 + 27]! << 8);
     const dir = at(efi);
     expect(new TextDecoder().decode(v.subarray(dir, dir + 11))).toBe(".          ");
     expect(new TextDecoder().decode(v.subarray(dir + 32, dir + 43))).toBe("..         ");
     expect(v[dir + 32 + 26]! | (v[dir + 32 + 27]! << 8)).toBe(0); // ".." of a directory directly under the root is 0, not the root's cluster 2
     // 2024-01-01 00:00:00: date = (44 << 9) | (1 << 5) | 1, time 0
-    const date = v[root + 24]! | (v[root + 25]! << 8);
+    const date = v[root + 32 + 24]! | (v[root + 32 + 25]! << 8);
     expect(date).toBe((44 << 9) | (1 << 5) | 1);
-    expect(v[root + 22]! | (v[root + 23]! << 8)).toBe(0);
+    expect(v[root + 32 + 22]! | (v[root + 32 + 23]! << 8)).toBe(0);
     // the boot sector: jump, OEM name, signature
     expect([v[0], v[2]]).toEqual([0xeb, 0x90]);
     expect(new TextDecoder().decode(v.subarray(3, 11))).toBe("MSWIN4.1");
+  });
+
+  it("the volume label is an entry of the root directory as well as a field of the boot sector, on FAT16 and FAT32; with no label there is neither", () => {
+    for (const mib of [20, 40]) {
+      const l = planFat(tree({ a: pattern(5) }), opts(sectors(mib)));
+      const r = readFatRef(bytesOf(l));
+      expect([l.type, r.label]).toEqual([mib === 20 ? "FAT16" : "FAT32", "BOOTFILE"]); // the reader checks that the entry and the boot sector agree
+    }
+    const bare = planFat(tree({ A: pattern(5) }), { ...opts(sectors(20)), label: "" });
+    expect(readFatRef(bytesOf(bare)).label).toBe("NO NAME");
+    const v = bytesOf(bare);
+    expect(new TextDecoder().decode(v.subarray(bare.dataStartSector * 512 - bare.rootDirSectors * 512, bare.dataStartSector * 512 - bare.rootDirSectors * 512 + 11))).toBe("A          "); // the first entry of the root is the file: no label entry
   });
 
   it("is deterministic: the same tree and options give the same bytes", () => {

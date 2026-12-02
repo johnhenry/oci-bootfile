@@ -22,7 +22,7 @@ else
   truncate -s 64M "$vars"
   cp "$code" "$vars.code"; truncate -s 64M "$vars.code"
   set -x
-  timeout --signal=KILL "$limit" qemu-system-aarch64 -machine "virt,accel=$accel" -cpu cortex-a57 -m 1024 -nographic -serial mon:stdio \
+  timeout --signal=KILL "$limit" qemu-system-aarch64 -machine "virt,accel=tcg" -cpu cortex-a57 -m 1024 -nographic -serial mon:stdio \
     -drive if=pflash,format=raw,readonly=on,file="$vars.code" -drive if=pflash,format=raw,file="$vars" \
     -drive format=raw,file="$disk",if=virtio "$@" < /dev/null > "$log" 2>&1
 fi

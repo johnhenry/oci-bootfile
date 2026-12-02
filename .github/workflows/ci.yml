@@ -61,13 +61,16 @@ jobs:
         run: |
           mkdir -p .cache/debian/debs
           ci/fetch-packages.sh amd64 .cache/debian
-          K=$(ls .cache/debian/linux-image-*/boot/vmlinuz-*)
+          ci/fetch-packages.sh amd64-cloud .cache/debian
+          K=$(ls .cache/debian/linux-image-*+deb13-amd64-unsigned/boot/vmlinuz-*)
           echo "KERNEL=$PWD/$K" >> "$GITHUB_ENV"
-          echo "KCONFIG=$PWD/$(ls .cache/debian/linux-image-*/boot/config-*)" >> "$GITHUB_ENV"
+          echo "KCONFIG=$PWD/$(ls .cache/debian/linux-image-*+deb13-amd64-unsigned/boot/config-*)" >> "$GITHUB_ENV"
+          echo "CLOUD_KERNEL=$PWD/$(ls .cache/debian/linux-image-*-cloud-amd64-unsigned/boot/vmlinuz-*)" >> "$GITHUB_ENV"
+          echo "CLOUD_KCONFIG=$PWD/$(ls .cache/debian/linux-image-*-cloud-amd64-unsigned/boot/config-*)" >> "$GITHUB_ENV"
           echo "LOADER=$PWD/.cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootx64.efi" >> "$GITHUB_ENV"
           echo "BUSYBOX=$PWD/.cache/debian/busybox-static/usr/bin/busybox" >> "$GITHUB_ENV"
           mkdir -p logs
-          file "$K" .cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootx64.efi .cache/debian/busybox-static/usr/bin/busybox | tee logs/files.txt
+          file "$K" "$(ls .cache/debian/linux-image-*-cloud-amd64-unsigned/boot/vmlinuz-*)" .cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootx64.efi .cache/debian/busybox-static/usr/bin/busybox | tee logs/files.txt
 
       - name: what the kernel config says about the drivers and the command line
         run: |
@@ -96,6 +99,8 @@ jobs:
           count=$(sgdisk -i 1 work/a.img | sed -n 's/^Partition size: \([0-9]*\) sectors.*/\1/p')
           dd if=work/a.img of=work/a-esp.img bs=512 skip="$start" count="$count" status=none
           fsck.fat -n -v work/a-esp.img | tee logs/a-fsck.txt
+          ! grep -q -E 'Label in boot sector|differ|Dirty|FAT size|Unused|lost' logs/a-fsck.txt
+          grep -q 'No problems found' logs/a-sgdisk.txt
           mdir -s -i work/a-esp.img :: | tee logs/a-mdir.txt
           mcopy -i work/a-esp.img ::/loader/entries/bootfile.conf - | tee logs/a-entry.txt
           mcopy -i work/a-esp.img ::/initrd.img work/a-initrd.gz
@@ -146,7 +151,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
-            --console ttyS0,115200 --user guest --workdir /tmp/wd \
+            --console ttyS0,115200 --on-exit poweroff --user guest --workdir /tmp/wd \
             --command '["sh","-c","echo BOOTFILE-USER uid=$(id -u) gid=$(id -g) pwd=$(pwd) home=$HOME"]' \
             -o work/d.img 2> logs/d-build.txt
           cat logs/d-build.txt
@@ -154,24 +159,29 @@ jobs:
           ci/expect.sh logs/d.log 'BOOTFILE-USER uid=405 gid=100 pwd=/tmp/wd' 'powering off'
           test "$rc" = 0
 
-      - name: "case (e): DHCP with QEMU user networking, decided by what the kernel config says"
+      - name: "case (e): DHCP with QEMU user networking, decided by what each kernel's config says (generic and cloud flavours)"
         if: ${{ !cancelled() }}
         run: |
-          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
-            --console ttyS0,115200 \
-            --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-END"]' \
-            -o work/e.img 2> logs/e-build.txt
           status=0
-          for model in e1000 virtio-net-pci; do
-            case $model in e1000) sym=CONFIG_E1000;; virtio-net-pci) sym=CONFIG_VIRTIO_NET;; esac
-            setting=$(grep -E "^$sym=" "$KCONFIG" || echo "$sym is not set")
-            echo "== model $model: kernel says: $setting"
-            rc=0; ci/qemu-boot.sh x86_64 work/e.img "logs/e-$model.log" 420 -nic "user,model=$model" || rc=$?
-            if [ "$setting" = "$sym=y" ]; then
-              ci/expect.sh "logs/e-$model.log" 'asking for an address on' 'inet 10\.0\.2\.15' 'nameserver' || status=1
-            else
-              ci/expect.sh "logs/e-$model.log" 'no network interface found \(the kernel needs the driver' '!inet 10\.0\.2\.15' || status=1
-            fi
+          for flavour in generic cloud; do
+            if [ $flavour = generic ]; then K=$KERNEL; C=$KCONFIG; else K=$CLOUD_KERNEL; C=$CLOUD_KCONFIG; fi
+            node src/node/cli.ts work/alpine-oci --kernel "$K" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
+              --console ttyS0,115200 --on-exit poweroff \
+              --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-END"]' \
+              -o work/e-$flavour.img 2> logs/e-$flavour-build.txt
+            for model in e1000 virtio-net-pci; do
+              case $model in e1000) sym=CONFIG_E1000;; virtio-net-pci) sym=CONFIG_VIRTIO_NET;; esac
+              setting=$(grep -E "^$sym=" "$C" || echo "$sym is not set")
+              echo "== kernel $flavour, NIC model $model: the kernel config says: $setting"
+              echo "- kernel $flavour, NIC $model: \`$setting\`" >> "$GITHUB_STEP_SUMMARY"
+              rc=0; ci/qemu-boot.sh x86_64 work/e-$flavour.img "logs/e-$flavour-$model.log" 300 -nic "user,model=$model" || rc=$?
+              if [ "$setting" = "$sym=y" ]; then
+                ci/expect.sh "logs/e-$flavour-$model.log" 'asking for an address on' 'inet 10\.0\.2\.15' 'nameserver 10\.0\.2\.3' || status=1
+              else
+                ci/expect.sh "logs/e-$flavour-$model.log" 'no network interface found \(the kernel needs the driver' '!inet 10\.0\.2\.15' || status=1
+              fi
+              test "$rc" = 0 || status=1
+            done
           done
           exit $status
 
@@ -201,4 +211,68 @@ jobs:
             logs/
             work/c-expected.txt
             work/c-got.txt
+          if-no-files-found: warn
+
+  boot-aarch64:
+    name: boot proof, arm64 (QEMU and AAVMF, experimental)
+    needs: check
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-audit --no-fund
+
+      - name: install QEMU, AAVMF and checking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 skopeo gdisk mtools dosfstools jq file
+          dpkg-query -W qemu-system-arm qemu-efi-aarch64 | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l /usr/share/AAVMF
+
+      - name: cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/debian/debs
+          key: debs-arm64-${{ hashFiles('ci/packages.tsv') }}
+
+      - name: fetch the pinned arm64 kernel, boot loader and busybox (Debian snapshot, sha256 checked)
+        run: |
+          mkdir -p .cache/debian/debs logs work
+          ci/fetch-packages.sh arm64 .cache/debian
+          K=$(ls .cache/debian/linux-image-*-arm64-unsigned/boot/vmlinuz-*)
+          echo "KERNEL=$PWD/$K" >> "$GITHUB_ENV"
+          echo "KCONFIG=$PWD/$(ls .cache/debian/linux-image-*-arm64-unsigned/boot/config-*)" >> "$GITHUB_ENV"
+          echo "LOADER=$PWD/.cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" >> "$GITHUB_ENV"
+          echo "BUSYBOX=$PWD/.cache/debian/busybox-static/usr/bin/busybox" >> "$GITHUB_ENV"
+          file "$K" .cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootaa64.efi .cache/debian/busybox-static/usr/bin/busybox | tee logs/files.txt
+          grep -E '^(CONFIG_EFI_STUB|CONFIG_EFI_ZBOOT|CONFIG_BLK_DEV_INITRD|CONFIG_RD_GZIP|CONFIG_DEVTMPFS|CONFIG_SERIAL_AMBA_PL011_CONSOLE|CONFIG_VIRTIO_PCI|CONFIG_VIRTIO_NET|CONFIG_VIRTIO_BLK)[= ]' "$(ls .cache/debian/linux-image-*-arm64-unsigned/boot/config-*)" | tee logs/kernel-config.txt
+
+      - name: the image (alpine, by digest, arm64) as an OCI layout
+        run: skopeo copy --override-os linux --override-arch arm64 "docker://$ALPINE_REF" oci:work/alpine-oci:3.23
+
+      - name: build the disk with the CLI
+        run: |
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --arch aarch64 \
+            --console ttyAMA0,115200 --on-exit poweroff \
+            --command '["sh","-c","echo BOOTFILE-PROOF-ARM64 $(uname -m) $(cat /etc/alpine-release)"]' \
+            -o work/g.img --plan 2> logs/g-build.txt || { cat logs/g-build.txt; exit 1; }
+          cat logs/g-build.txt
+          sgdisk -v work/g.img
+
+      - name: "case (g): boot the arm64 disk (QEMU virt, cortex-a57, AAVMF; software emulation)"
+        run: |
+          rc=0; ci/qemu-boot.sh aarch64 work/g.img logs/g.log 1500 || rc=$?
+          ci/expect.sh logs/g.log 'BOOTFILE-PROOF-ARM64 aarch64 [0-9]+\.[0-9]+' 'powering off'
+          test "$rc" = 0
+
+      - name: upload the serial logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-aarch64-logs
+          path: logs/
           if-no-files-found: warn

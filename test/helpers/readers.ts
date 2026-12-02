@@ -172,6 +172,7 @@ export function readFatRef(v: Uint8Array): FatRef {
   };
   const files: FatRef["files"] = new Map();
   const dirs: FatRef["dirs"] = new Map();
+  let rootLabel: string | undefined;
   const walkDir = (bytes: Uint8Array, path: string, selfFirst: number, parentFirst: number, isRoot: boolean): void => {
     let lfn: { units: number[]; sum: number; expect: number } | undefined;
     const seen = new Set<string>();
@@ -189,6 +190,13 @@ export function readFatRef(v: Uint8Array): FatRef {
         const slots = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
         slots.forEach((s, k) => (lfn!.units[(idx - 1) * 13 + k] = le(e, s, 2)));
         lfn.expect = idx - 1;
+        continue;
+      }
+      if (attr === 0x08) {
+        // the volume label entry: only in the root, once, with no cluster and no size
+        if (!isRoot || rootLabel !== undefined) throw new Error("a volume label entry outside the root, or a second one");
+        if (le(e, 26, 2) !== 0 || le(e, 20, 2) !== 0 || le(e, 28, 4) !== 0) throw new Error("a volume label entry has no cluster and no size");
+        rootLabel = ascii(e, 0, 11).trimEnd();
         continue;
       }
       const short = ascii(e, 0, 11);
@@ -263,6 +271,8 @@ export function readFatRef(v: Uint8Array): FatRef {
   } else {
     walkDir(v.subarray((rsvd + nfats * fatSz) * bps, (rsvd + nfats * fatSz) * bps + rootEnt * 32), "", 0, 0, true);
   }
+  // the label of the boot sector is the label entry of the root directory, or "NO NAME" with no entry (fsck.fat reports a label that is only in the boot sector)
+  if (label === "NO NAME" ? rootLabel !== undefined : rootLabel !== label) throw new Error(`the boot sector's label is "${label}" but the root directory's label entry is ${JSON.stringify(rootLabel)}`);
   // every cluster marked used in the FAT belongs to a chain we followed, and the other way round
   let marked = 0;
   for (let c = 2; c < clusters + 2; c++) if (fat(c) !== 0) marked++;
