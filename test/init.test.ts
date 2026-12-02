@@ -37,6 +37,16 @@ const NASTY = [
   "%s %d \\0",
 ];
 
+/** `sh -n` on a script: parse only, run nothing. (Through a file: dash cannot read a script from /dev/stdin.) */
+function syntaxCheck(text: string): { status: number | null; stderr: string } {
+  const dir = tempDir("bootfile-test-");
+  const file = join(dir, "script.sh");
+  writeFileSync(file, text);
+  const r = spawnSync("/bin/sh", ["-n", file], { encoding: "utf8" });
+  rmSync(dir, { recursive: true, force: true });
+  return r;
+}
+
 const sh = existsSync("/bin/sh") && existsSync("/usr/bin/env") ? "/bin/sh" : "";
 
 describe("shell quoting", () => {
@@ -99,10 +109,10 @@ describe("shell quoting", () => {
     it("the whole generated init script is accepted by the shell's parser (sh -n) for every option", () => {
       for (const network of ["dhcp", "none"] as const) for (const onExit of ["ask", "shell", "poweroff"] as const) {
         const text = renderInitScript(specOf(["/bin/sh", "-c", NASTY.join("")], [["A", NASTY[3]!], ["B", NASTY[7]!]]), { hostname: "bootfile", network, onExit, askSeconds: 30 });
-        const r = spawnSync(sh, ["-n", "/dev/stdin"], { input: text, encoding: "utf8" });
+        const r = syntaxCheck(text);
         expect(r.status, `${network} ${onExit}: ${r.stderr}`).toBe(0);
       }
-      const d = spawnSync(sh, ["-n", "/dev/stdin"], { input: renderDhcpScript(), encoding: "utf8" });
+      const d = syntaxCheck(renderDhcpScript());
       expect(d.status, d.stderr).toBe(0);
     });
   });
