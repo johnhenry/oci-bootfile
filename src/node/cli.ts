@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+// oci-bootfile <image layout or archive> --kernel <file> [--loader <file>] [--busybox <file>] [--arch x86_64|aarch64] -o disk.img
+import { createWriteStream } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { parseArgs } from "node:util";
+import { createBootDisk } from "../bootfile.ts";
+import type { BootfileOptions } from "../bootfile.ts";
+import type { BootArch } from "../arch.ts";
+import { ARCHES } from "../arch.ts";
+import { BootfileError } from "../errors.ts";
+import { readImage } from "./oci.ts";
+
+const HELP = `oci-bootfile: write a bootable UEFI disk image from an OCI image, a kernel and a boot loader.
+
+usage: oci-bootfile <image> --kernel <file> -o <disk.img> [options]
+
+  <image>              an OCI image layout directory, or a tar archive from docker save, podman save or an OCI archive
+  --kernel <file>      Linux kernel built with the EFI stub (required)
+  --loader <file>      systemd-boot EFI binary for the target (required for --method loader, the default)
+  --busybox <file>     static busybox for the target; without it the image's program is the init process
+  --arch <arch>        x86_64 or aarch64 (default: the image's architecture)
+  -o, --output <file>  where to write the disk image (required)
+
+  --method <m>         loader (default) or stub
+  --console <value>    a console= value for the kernel command line, e.g. ttyS0,115200 (repeatable; the last is /dev/console)
+  --command <json>     run this command (a JSON array of strings) instead of the image's Entrypoint and Cmd
+  --env KEY=value      add an environment variable (repeatable; replaces the image's value of that name)
+  --user <user>        run as this user (uid, uid:gid, name or name:group) instead of the image's
+  --workdir <dir>      working directory instead of the image's
+  --hostname <name>    the machine's host name
+  --network <mode>     dhcp (default) or none
+  --on-exit <action>   ask (default), shell or poweroff: what to do when the command ends
+  --extra-cmdline <s>  more words for the kernel command line
+  --compression <c>    gzip (default) or none
+  --plan               print the plan (files, sizes, command line, notes) as JSON on standard error
+  -h, --help           this text
+`;
+
+async function main(): Promise<void> {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      kernel: { type: "string" }, loader: { type: "string" }, busybox: { type: "string" }, arch: { type: "string" }, output: { type: "string", short: "o" },
+      method: { type: "string" }, console: { type: "string", multiple: true }, command: { type: "string" }, env: { type: "string", multiple: true }, user: { type: "string" },
+      workdir: { type: "string" }, hostname: { type: "string" }, network: { type: "string" }, "on-exit": { type: "string" }, "extra-cmdline": { type: "string" },
+      compression: { type: "string" }, plan: { type: "boolean" }, help: { type: "boolean", short: "h" },
+    },
+  });
+  if (values.help) { process.stdout.write(HELP); return; }
+  const fail = (msg: string): never => { throw new BootfileError("usage", `${msg}\n\n${HELP}`); };
+  if (positionals.length !== 1) fail("give exactly one image (a layout directory or an archive).");
+  if (!values.kernel) fail("--kernel is required.");
+  if (!values.output) fail("-o/--output is required.");
+  const oneOf = <T extends string>(name: string, v: string | undefined, allowed: readonly T[]): T | undefined => {
+    if (v === undefined) return undefined;
+    if (!(allowed as readonly string[]).includes(v)) fail(`--${name} must be one of: ${allowed.join(", ")}.`);
+    return v as T;
+  };
+  const arch = oneOf<BootArch>("arch", values.arch, ["x86_64", "aarch64"]);
+  const options: BootfileOptions = {};
+  if (arch) options.arch = arch;
+  const method = oneOf("method", values.method, ["loader", "stub"] as const);
+  if (method) options.method = method;
+  const network = oneOf("network", values.network, ["dhcp", "none"] as const);
+  if (network) options.network = network;
+  const onExit = oneOf("on-exit", values["on-exit"], ["ask", "shell", "poweroff"] as const);
+  if (onExit) options.onExit = onExit;
+  const compression = oneOf("compression", values.compression, ["gzip", "none"] as const);
+  if (compression) options.compression = compression;
+  if (values.console?.length) options.consoles = values.console;
+  if (values.hostname) options.hostname = values.hostname;
+  if (values["extra-cmdline"]) options.extraCmdline = values["extra-cmdline"];
+  if (values.command !== undefined) {
+    let c: unknown;
+    try { c = JSON.parse(values.command); } catch { c = undefined; }
+    if (!Array.isArray(c) || c.length === 0 || !c.every((x) => typeof x === "string")) fail("--command must be a JSON array of strings, for example '[\"sh\",\"-c\",\"echo hi\"]'.");
+    options.command = c as string[];
+  }
+
+  const read = async (p: string | undefined): Promise<Uint8Array | undefined> => (p === undefined ? undefined : new Uint8Array(await readFile(p)));
+  const kernel = (await read(values.kernel))!;
+  const loader = await read(values.loader);
+  const busybox = await read(values.busybox);
+
+  const image = await readImage(positionals[0]!, arch ? { architecture: ARCHES[arch].oci } : {});
+  try {
+    const config = { ...image.config };
+    if (values.env?.length) config.env = [...(config.env ?? []), ...values.env];
+    if (values.user !== undefined) config.user = values.user;
+    if (values.workdir !== undefined) config.workingDir = values.workdir;
+    const disk = await createBootDisk({
+      image: { architecture: image.architecture, config, id: image.id, name: image.name, files: image.files },
+      kernel,
+      ...(loader ? { loader } : {}),
+      ...(busybox ? { busybox } : {}),
+      options,
+    });
+    if (values.plan) process.stderr.write(JSON.stringify(disk.plan, null, 2) + "\n");
+    await pipeline(Readable.fromWeb(disk.stream() as import("node:stream/web").ReadableStream<Uint8Array>), createWriteStream(values.output!));
+    process.stderr.write(`wrote ${values.output} (${disk.size} bytes, ${disk.plan.arch}, method ${disk.plan.method}, ${disk.plan.init === "helper" ? "init helper" : "no init helper"})\n`);
+    for (const n of disk.plan.notes) process.stderr.write(`note: ${n}\n`);
+  } finally {
+    await image.close();
+  }
+}
+
+main().catch((e: unknown) => {
+  process.stderr.write(`oci-bootfile: ${e instanceof BootfileError ? e.message : e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
+  process.exitCode = 1;
+});
