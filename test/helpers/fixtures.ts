@@ -1,5 +1,5 @@
 // Small stand-ins for what a caller supplies, for the tests: a PE file that passes the header check (it is not a kernel and nothing runs it), a static ELF, and images made from layers
-// through the layer store's own code.
+// through the library's own layer reader.
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

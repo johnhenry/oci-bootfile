@@ -78,7 +78,7 @@ describe("flattening an image's layers into cpio entries (layers.ts, then rootfs
     await close();
   });
 
-  it("hard links: one inode, the data of the 2.5 MB file stored once (with the last name), read back byte for byte through the layer store's reads", async () => {
+  it("hard links: one inode, the data of the 2.5 MB file stored once (with the last name), read back byte for byte", async () => {
     const { fs, close } = await imageFs([base, top]);
     const { members } = await archive(fs);
     const trio = members.filter((m) => m.name.startsWith("bin/") && m.name !== "bin");
