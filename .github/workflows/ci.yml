@@ -133,7 +133,7 @@ jobs:
           grep -E 'CONFIG_CMDLINE' "$KCONFIG" | tee -a logs/kernel-config.txt || true
           { echo '### kernel configuration (Debian linux-image, amd64)'; echo '```'; cat logs/kernel-config.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: the kernels' module directories (Debian's unsigned packages ship no modules.dep: the cloud kernel's gets one from depmod -b, the generic kernel's is left without, so the disk writer's TypeScript depmod works it out)
+      - name: "the kernels' module directories (Debian's unsigned packages ship no modules.dep; the cloud kernel's gets one from depmod -b, the generic kernel's is left without, so the TypeScript depmod works it out)"
         run: |
           for pkg in "linux-image-*+deb13-amd64-unsigned" "linux-image-*-cloud-amd64-unsigned"; do
             src=$(ls -d .cache/debian/$pkg)
