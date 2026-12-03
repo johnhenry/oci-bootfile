@@ -15,3 +15,5 @@ export type { BootArch } from "./arch.ts";
 export { planModules, parseModules, loadOrder, moduleName, DEFAULT_NIC_MODULES, DEFAULT_STORAGE_MODULES } from "./modules.ts";
 export type { ModulePlan, ModuleRequest, ModuleSource, ModuleTree } from "./modules.ts";
 export { xzDecode, isXz } from "./xz.ts";
+export { depmod, readModinfo } from "./depmod.ts";
+export type { DepmodOptions, DepmodResult, ModInfo, ModuleFile } from "./depmod.ts";
