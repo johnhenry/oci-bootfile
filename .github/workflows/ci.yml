@@ -224,7 +224,7 @@ jobs:
           sgdisk -i 2 work/h.img | grep -E 'Partition name|Partition GUID code' | tee -a logs/h-sgdisk.txt
           echo "---- boot 1: the data partition is empty"
           rc=0; ci/qemu-boot.sh x86_64 work/h.img logs/h1.log 300 || rc=$?
-          ci/expect.sh logs/h1.log 'loaded module virtio_blk\.ko' 'is empty: making an ext2 file system on it \(first boot\)' 'formatted and mounted' '/dev/vda2 /var/lib/bootdata ext[234] ' 'BOOTFILE-DATA-WRITE' 'BOOTFILE-DATA-APK .*repositories' '!BOOTFILE-DATA-READ' 'powering off' || status=1
+          ci/expect.sh logs/h1.log 'loaded module virtio_blk\.ko' 'is empty: making an ext2 file system on it \(first boot\)' 'formatted and mounted' '/dev/vda2 /var/lib/bootdata ext[234] ' '^BOOTFILE-DATA-WRITE$' 'BOOTFILE-DATA-APK .*repositories' '!^BOOTFILE-DATA-READ' 'powering off' || status=1
           test "$rc" = 0 || status=1
           echo "---- the file system, looked at from outside the guest"
           dd if=work/h.img of=work/h-data.img bs=512 skip="$start" count="$count" status=none
@@ -234,13 +234,13 @@ jobs:
           grep -q "$TOKEN" logs/h-token-after-boot1.txt && echo "EVIDENCE: the token written by the guest is in the file system's /volumes/var/lib/bootdata/token" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
           echo "---- boot 2: the same file again"
           rc=0; ci/qemu-boot.sh x86_64 work/h.img logs/h2.log 300 || rc=$?
-          ci/expect.sh logs/h2.log 'mounted, it already holds a file system' '!making an ext2 file system' '!BOOTFILE-DATA-WRITE' "BOOTFILE-DATA-READ $TOKEN" 'BOOTFILE-DATA-APK .*repositories' || status=1
+          ci/expect.sh logs/h2.log 'mounted, it already holds a file system' '!making an ext2 file system' '!^BOOTFILE-DATA-WRITE' "^BOOTFILE-DATA-READ $TOKEN$" 'BOOTFILE-DATA-APK .*repositories' || status=1
           test "$rc" = 0 || status=1
           for bus in nvme ahci; do
             echo "---- boot 3 ($bus): the same file, attached through a different controller"
             rc=0; DISK_BUS=$bus ci/qemu-boot.sh x86_64 work/h.img logs/h3-$bus.log 300 || rc=$?
             case $bus in nvme) drv='loaded module nvme\.ko'; dev='/dev/nvme0n1p2 /var/lib/bootdata';; ahci) drv='loaded module ahci\.ko'; dev='/dev/sd[a-z]2 /var/lib/bootdata';; esac
-            ci/expect.sh logs/h3-$bus.log "$drv" "$dev" "BOOTFILE-DATA-READ $TOKEN" '!making an ext2 file system' || status=1
+            ci/expect.sh logs/h3-$bus.log "$drv" "$dev" "^BOOTFILE-DATA-READ $TOKEN$" '!making an ext2 file system' || status=1
             test "$rc" = 0 || status=1
           done
           echo "---- a data partition that holds something else is not formatted"
@@ -250,7 +250,7 @@ jobs:
           jstart=$(sgdisk -i 2 work/h-junk.img | sed -n 's/^First sector: \([0-9]*\).*/\1/p')
           printf 'NOT A FILE SYSTEM, SOMEONE ELSES DATA' | dd of=work/h-junk.img bs=512 seek="$jstart" conv=notrunc status=none
           rc=0; ci/qemu-boot.sh x86_64 work/h-junk.img logs/h-junk.log 300 || rc=$?
-          ci/expect.sh logs/h-junk.log 'NOT formatting it \(it is not empty\)' 'NOT starting the command' '!BOOTFILE-DATA-SHOULD-NOT-RUN' '!making an ext2 file system' || status=1
+          ci/expect.sh logs/h-junk.log 'NOT formatting it \(it is not empty\)' 'NOT starting the command' '!^BOOTFILE-DATA-SHOULD-NOT-RUN' '!making an ext2 file system' || status=1
           test "$rc" = 0 || status=1
           dd if=work/h-junk.img bs=512 skip="$jstart" count=1 status=none | grep -q 'NOT A FILE SYSTEM, SOMEONE ELSES DATA' && echo "EVIDENCE: the other data is still there after the boot" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
           echo "---- without the module directory the kernel cannot see the disk: the partition is not found and the command does not start"
@@ -258,7 +258,7 @@ jobs:
             --console ttyS0,115200 --on-exit poweroff --network none --data 32M --volume /var/lib/bootdata --data-wait 4 \
             --command '["sh","-c","echo BOOTFILE-DATA-SHOULD-NOT-RUN"]' -o work/h-nomod.img 2> logs/h-nomod-build.txt
           rc=0; ci/qemu-boot.sh x86_64 work/h-nomod.img logs/h-nomod.log 300 || rc=$?
-          ci/expect.sh logs/h-nomod.log 'data partition: none found \(waited 4s' 'NOT starting the command' '!BOOTFILE-DATA-SHOULD-NOT-RUN' || status=1
+          ci/expect.sh logs/h-nomod.log 'data partition: none found \(waited 4s' 'NOT starting the command' '!^BOOTFILE-DATA-SHOULD-NOT-RUN' || status=1
           test "$rc" = 0 || status=1
           exit $status
 
@@ -385,10 +385,10 @@ jobs:
             --console ttyAMA0,115200 --on-exit poweroff --network none --data 64M --volume /var/lib/bootdata --command "$CMD" -o work/g3.img 2> logs/g3-build.txt
           sgdisk -v work/g3.img | tee logs/g3-sgdisk.txt
           rc=0; ci/qemu-boot.sh aarch64 work/g3.img logs/g3-1.log 1500 -nic none || rc=$?
-          ci/expect.sh logs/g3-1.log 'loaded module virtio_blk\.ko' 'is empty: making an ext2 file system on it \(first boot\)' '/dev/vda2 /var/lib/bootdata ext[234] ' 'BOOTFILE-DATA-WRITE' '!BOOTFILE-DATA-READ' || status=1
+          ci/expect.sh logs/g3-1.log 'loaded module virtio_blk\.ko' 'is empty: making an ext2 file system on it \(first boot\)' '/dev/vda2 /var/lib/bootdata ext[234] ' '^BOOTFILE-DATA-WRITE$' '!^BOOTFILE-DATA-READ' || status=1
           test "$rc" = 0 || status=1
           rc=0; ci/qemu-boot.sh aarch64 work/g3.img logs/g3-2.log 1500 -nic none || rc=$?
-          ci/expect.sh logs/g3-2.log 'mounted, it already holds a file system' '!making an ext2 file system' "BOOTFILE-DATA-READ $TOKEN" '!BOOTFILE-DATA-WRITE' || status=1
+          ci/expect.sh logs/g3-2.log 'mounted, it already holds a file system' '!making an ext2 file system' "^BOOTFILE-DATA-READ $TOKEN$" '!^BOOTFILE-DATA-WRITE' || status=1
           test "$rc" = 0 || status=1
           exit $status
 

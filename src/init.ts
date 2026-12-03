@@ -383,11 +383,12 @@ export function renderInitScript(spec: RunSpec, o: ScriptOptions): string {
     'case " $($bb cat /proc/cmdline) " in *" bootfile.shell "*) say "bootfile.shell is on the kernel command line: a shell first"; $tty $bb sh;; esac',
     `$bb mkdir -p ${shQuote(spec.workingDir)}`,
     `cd ${shQuote(spec.workingDir)} || say "cannot enter the working directory"`,
-    `say ${shQuote("starting " + JSON.stringify(spec.argv))}`,
   );
+  const starting = `say ${shQuote("starting " + JSON.stringify(spec.argv))}`;
   if (o.data) {
     add(
       'if [ "$data_ok" = 1 ] || [ "$data_required" = 0 ]; then',
+      "  " + starting,
       "  " + renderLaunch(spec, { bb: "$bb", tty: "$tty" }),
       "  rc=$?",
       "else",
@@ -396,7 +397,7 @@ export function renderInitScript(spec: RunSpec, o: ScriptOptions): string {
       "fi",
     );
   } else {
-    add(renderLaunch(spec, { bb: "$bb", tty: "$tty" }), "rc=$?");
+    add(starting, renderLaunch(spec, { bb: "$bb", tty: "$tty" }), "rc=$?");
   }
   add(
     "cd /",
