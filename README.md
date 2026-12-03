@@ -14,6 +14,7 @@ skopeo copy docker://docker.io/library/alpine:3.23 oci:alpine-oci:3.23   # or: d
 node src/node/cli.ts alpine-oci --kernel vmlinuz --loader systemd-bootx64.efi --busybox busybox --modules /lib/modules/6.12.117+deb13-amd64 \
   --console ttyS0,115200 --command '["sh","-c","echo hello from $(uname -m)"]' -o disk.img
 dd if=disk.img of=/dev/rdiskN bs=4m          # your own flashing tool; double-check the device
+# add --data 256M --volume /var/lib/myapp to keep that directory across restarts (see "Data partition")
 ```
 
 `node src/node/cli.ts --help` lists every option. The input can be an OCI image layout directory or a tar archive from `docker save`, `podman save` or an OCI archive; a layout with several platforms needs `--arch`.
@@ -41,6 +42,7 @@ LBA 0          protective MBR
 LBA 1          GPT header                              512-byte sectors only
 LBA 2..33      partition entry array
 LBA 2048..     one EFI System Partition, FAT32 (FAT16 below about 33 MiB), whole MiB, label BOOTFILE
+next           only with a data partition: "Linux filesystem data", name bootfile-data, whole MiB, all zeros in the file
 last sector    backup GPT header (backup entry array just before it)
 
 ESP, method "loader" (the default)
@@ -82,9 +84,34 @@ A distribution kernel keeps most drivers as modules, and the machine's root is t
 
 Soft dependencies (`modules.softdep`), module parameters and firmware files are not read. Aliases with characters the generated shell `case` could not carry safely are left out and noted. Size: with the 15 modules of the generic amd64 kernel in the CI case the initramfs of the alpine image grows from about 8 MiB to 15 MiB unpacked (6 MiB gzip).
 
+## Data partition
+
+By default nothing survives a power cycle: the system and everything the command writes live in RAM. With `--data <size>` (`options.data`) the disk gets a second partition, and the paths the image declares as volumes (`Volumes` in its configuration) plus any named with `--volume <path>` (`options.data.volumes`) are kept on it.
+
+What is written: a GPT entry of type `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux filesystem data) named `bootfile-data`, right after the ESP, a whole number of MiB, **all zeros**. Size: `--data 64M`, default 256 MiB, at least 16 MiB, rounded up to a whole MiB; the disk file is that much bigger (the zeros are streamed like the rest, never held in memory, and the size is known before the first byte). The total is still limited by `maxDiskBytes` (8 GiB unless raised).
+
+What the init does (`/.bootfile/init`, tested with a real shell in `test/data.test.ts` and booted in CI):
+
+1. loads the disk and file system modules (see "Kernel modules": the storage defaults are `virtio_blk virtio_scsi nvme ahci ata_piix ata_generic sd_mod xhci_pci ehci_pci usb_storage uas`, loaded when their hardware is present, and `crc32c_generic`, `ext4`, `ext2` where the kernel has them) and finds the partition whose GPT name is `bootfile-data` in `/sys/class/block/*/uevent`, waiting up to `--data-wait` seconds (default 20; a USB stick appears late). `bootfile.data=<device>` on the kernel command line names it directly (it is the way out if two disks carry such a partition: otherwise the first in sysfs order is used);
+2. **first boot**: mounting fails and the first MiB is all zeros, so `mke2fs -F -m 0 -b 4096 -L bootfile-data` (busybox's) makes an ext2 file system, which is then mounted. **Later boots**: the file system is there and is mounted as it is. If mounting fails and the partition is **not** empty, nothing is written ("NOT formatting it"): it may hold someone's data, or this kernel lacks the driver;
+3. for each volume path, `<data>/volumes<path>` is created on first use as a copy of the image's own directory at that path (`cp -a`: owners, modes and symlinks kept; an empty directory when the image has none), through a scratch name and a rename, so a power cut during the copy leaves no half-seeded volume; then it is bind-mounted over the path. Later boots never copy again: what the application changed is what it finds. A volume that is a symbolic link or a file in the image is refused (that volume only);
+4. when the data partition cannot be found or mounted the command is **not started** (it would write into RAM, believing it was keeping the data); `--data-optional` starts it anyway. When the command ends the volumes and the partition are unmounted before power off (best effort: a busy mount stays and is said).
+
+**Why ext2 made by the init, and not the others.** The page that will call this library cannot run `mkfs`, so either the library writes a file system or the init makes one on first boot.
+- *FAT written by the library* (the writer exists here): easiest to prove, but FAT has no owners, modes, symbolic links or hard links, names are case-insensitive, files stop at 4 GiB, and `chown` fails. A database image such as PostgreSQL or MySQL refuses to start on it (it wants its data directory owned by its user with mode 0700), and anything that creates a symlink or relies on file modes breaks. Fine for plain files only. Not implemented.
+- *ext2 made by the init with busybox `mke2fs`* (chosen): real Unix semantics, nothing new to write in TypeScript, and busybox-static in Debian carries the applet (the library checks that the busybox it is given mentions `mke2fs`, and says so if not). Costs: no journal (a power cut during a write can leave the file system inconsistent, and no `fsck` is run at boot: the init syncs and unmounts at the end of the command, but a cut before that is not repaired); the formatting is done by the machine, at first boot, with whatever `mke2fs` options busybox supports (it made `dir_index filetype sparse_super`, 4 KiB blocks, one inode per 4 KiB); no label or UUID is fixed in the file.
+- *ext4*: needs e2fsprogs' `mke2fs`, which busybox is not. (The kernel's ext4 driver is what mounts the ext2 file system on Debian kernels: `CONFIG_EXT4_USE_FOR_EXT2=y`, no separate ext2 driver exists there; the init mounts `-t ext2` and falls back to `-t ext4`.)
+- *a small ext2 writer in TypeScript* (an empty file system with a root directory, no first-boot formatting and a fixed UUID): larger, not needed to prove the design; a possible later step.
+
+**Moving the disk to another machine.** The data is found by the partition's name, not by a device node, so any machine whose kernel has the driver of the controller the disk sits on finds it again (CI boots one file through virtio, NVMe and AHCI). The file system carries no machine identity. A different CPU architecture cannot boot the same disk, so the question does not arise there. If the volume list of the disk is different from the one used before, new volumes start from the image's files and volumes no longer listed stay on the partition untouched.
+
+**What is not kept, and re-flashing.** The system (kernel, boot loader, the image's files) is replaced every time the whole disk file is written: **flashing a new file to the stick erases the data partition too**, because it is part of the file (zeros). Keeping the data across an update of the system needs a mode that writes only the system partition and leaves the data partition alone; it is not in this version (it needs the system partition to keep a fixed size and place, and the GPT to be rewritten with the same data entry). Do not rely on writing only the first part of a new file over an old stick: nothing here makes or tests that.
+
+Other limits: only one data partition; no encryption, quotas or resizing (a bigger stick does not grow it); volumes are seeded from the image only once; ownership is by numeric id (the same as in the image).
+
 ## Limits
 
-- The machine runs from RAM. It needs memory for the compressed image, the unpacked image and a few hundred MiB more (`plan.ramHintBytes`). Nothing persists; a power cut loses what the command wrote.
+- The machine runs from RAM. It needs memory for the compressed image, the unpacked image and a few hundred MiB more (`plan.ramHintBytes`). Nothing persists unless a data partition is asked for (see above); a power cut loses what the command wrote to RAM.
 - The kernel you supply must carry the machine's drivers, built in or as modules from a module directory you also supply (see "Kernel modules"). Without one, Debian's kernels (`CONFIG_E1000=m`, `CONFIG_VIRTIO_NET=m`, ...) leave the machine with no network; the init says so in words ("no network interface found ...") and carries on. The default network card modules are only proved on QEMU's virtio-net and e1000; the others (e1000e, igb, igc, ixgbe, r8169) are loaded by the same mechanism but no machine in CI has them. Network cards that need firmware files (some r8169 and ixgbe revisions) get none: the firmware is not copied. The root is the initramfs in RAM, so no disk driver is needed after the loader.
 - Secure Boot must be off, unless you supply a signed chain; nothing here signs anything.
 - Flashing the file is your job (`dd`, balenaEtcher, ...). A web page cannot write a raw device.
@@ -92,7 +119,7 @@ Soft dependencies (`modules.softdep`), module parameters and firmware files are 
 - 512-byte sectors only. A disk file flashed to a device with 4096-byte sectors will not be read as a GPT disk.
 - The kernel must be a PE file (built with `CONFIG_EFI_STUB`); a gzip-compressed kernel or an ELF `vmlinux` is refused by its first bytes.
 - Layers must be tar or tar+gzip (not zstd). A file of 4 GiB or more cannot go into the archive or onto the FAT volume; a disk over 8 GiB is refused unless raised.
-- The command runs once: no restart policy, no health check, no second container, no volumes, no published ports.
+- The command runs once: no restart policy, no health check, no second container, no published ports. Volumes only with the data partition.
 - `--method stub` (the kernel itself as `BOOTX64.EFI`, no loader) is in the code but is not supported with a stock distribution kernel: see below. It is not covered by any claim here.
 
 ## What the boot job fetches
@@ -126,7 +153,9 @@ The test image is `alpine:3.23`, by digest `sha256:469c9ea410b9215eaee7976ba6c06
 | (e) kernel modules, DHCP and a fetch, with QEMU user networking (`-nic user,model=...`) | the module directory of each Debian kernel gets `modules.dep` from `depmod`; the disk is built with `--modules`; a tiny HTTP server on the runner serves a random token; the guest must print a lease line, `inet 10.0.2.15`, `nameserver 10.0.2.3` and the token it fetched with `wget` from `10.0.2.2:8000` (the host as the guest sees it). Four boots: generic kernel with `virtio-net-pci` and with `e1000`, cloud kernel with `virtio-net-pci`; and the cloud kernel with `e1000`, which has no such driver at all and must say "no network interface found" | passes: `[bootfile] loaded module virtio_net.ko` (or `e1000.ko`), `[bootfile] lease: address 10.0.2.15 on eth0, router 10.0.2.2, dns 10.0.2.3`, `BOOTFILE-NET-FETCH <token>` |
 | (f) method `stub` | with the Debian kernel, which has `# CONFIG_CMDLINE_BOOL is not set`, the firmware starts the kernel as `BOOTX64.EFI`; the kernel has no built-in command line and the firmware passes none, so there is no `initrd=` and no `console=`, and nothing appears on the serial console in 150 s | not supported with a stock distribution kernel. A kernel built with a built-in command line was not tried |
 | (g) arm64 | the same as (a) on `-machine virt -cpu cortex-a57` with AAVMF and Debian's arm64 kernel (a PE `Image`): `BOOTFILE-PROOF-ARM64 aarch64 3.23.8`, then power off | passes (the job is marked experimental; it runs in software emulation) |
+| (h) data partition, x86-64 | one disk (`--data 64M --volume /var/lib/bootdata --volume /etc/apk`, a command that writes a random token on first run and prints it when it finds it): boot 1 makes the file system and the guest writes the token; the file system is then checked from outside (`e2fsck -fn`, `dumpe2fs`, `debugfs cat` of the token); boot 2 is **the same file** and must print the token and not format; boots 3 attach the same file as **NVMe** and as **AHCI** and must print it again; then a disk whose data partition was overwritten with other bytes must not be formatted and must not start the command; and a disk built without a module directory must not find the partition and must not start the command | passes: `data partition /dev/vda2 is empty: making an ext2 file system on it (first boot)`, `/dev/vda2 /var/lib/bootdata ext2 rw,relatime`, `BOOTFILE-DATA-READ <token>` after the restart (and as `/dev/nvme0n1p2`, `/dev/sda2`), `NOT formatting it (it is not empty)`, `none found (waited 4s` |
 | (g2) arm64 with modules | as (e) with `-nic user,model=virtio-net-pci` on the arm64 machine | passes: lease `10.0.2.15 on eth0` and the fetched token |
+| (g3) arm64, data partition | as the first two boots of (h) on `-machine virt` | passes: first boot formats, the restart prints the token |
 
 The job also checks the x86-64 disk from outside the library: `sgdisk -v` finds no problems in the GPT, `fsck.fat -n` finds none in the ESP, `mdir` lists it and `cpio -it` lists the initramfs. The unit tests check every byte written against independent readers in `test/helpers/readers.ts` that share no code with the writers, and on macOS also against `fsck_msdos`, `bsdtar` and `cpio`.
 
@@ -134,6 +163,7 @@ The job also checks the x86-64 disk from outside the library: `sgdisk -v` finds 
 
 - Real hardware. Only QEMU with OVMF and AAVMF was used. Another firmware may read the GPT or the FAT differently.
 - Any kernel but Debian's 6.12.117 generic, cloud and arm64 builds, and any boot loader but systemd-boot 257.13.
+- Real disks and USB sticks for the data partition (only QEMU's virtio, NVMe and AHCI devices were used; the USB and other controller modules in the default set are untested), a data partition larger than 64 MiB, a power cut during a write (ext2 has no journal and nothing here runs `fsck`), a database or any real application on the volume, an image whose own `Volumes` are used (CI names the paths with `--volume`; reading `Volumes` is only unit tested), and keeping the data across a re-flash.
 - Network cards other than QEMU's virtio-net and e1000 (the other default modules are untested), a card that needs firmware, a USB network adapter, Wi-Fi.
 - Secure Boot, 4Kn disks, a USB stick, an image with a supplementary group, a very large image, or an image whose program needs more than its own files and the busybox.
 - That an image runs correctly: only the image's command line is started, with the files the image has.

@@ -1,7 +1,7 @@
-// A GUID Partition Table (UEFI specification, chapter 5) with ONE partition, the EFI System Partition, on a disk of 512-byte sectors.
+// A GUID Partition Table (UEFI specification, chapter 5) with the EFI System Partition and, optionally, a second partition for data, on a disk of 512-byte sectors.
 //
 // Layout in sectors (LBA):  0 protective MBR | 1 primary header | 2..33 primary entry array (128 entries of 128 bytes) | 34..2047 empty | 2048.. the partition (1 MiB aligned)
-// | empty | N-33..N-2 backup entry array | N-1 backup header, N being the number of sectors of the disk. The last 1 MiB of the disk is kept for the backup so the partition end
+// (then, when there is one, the data partition, also a whole number of MiB) | empty | N-33..N-2 backup entry array | N-1 backup header, N being the number of sectors of the disk. The last 1 MiB of the disk is kept for the backup so the partition end
 // is aligned as well. 4096-byte-sector disks (4Kn) are NOT supported: every size here is in 512-byte sectors and a file written for a 4Kn device would put the tables in the wrong places.
 //
 // Every GUID is written the way the specification stores it: the first three groups little endian, the last two as written. Checksums are CRC-32 (crc32.ts): the header's over its 92 bytes with
@@ -20,6 +20,10 @@ export const ENTRY_ARRAY_SECTORS = (ENTRY_COUNT * ENTRY_SIZE) / SECTOR; // 32
 export const TAIL_SECTORS = 2048;
 /** The EFI System Partition type: C12A7328-F81F-11D2-BA4B-00A0C93EC93B. */
 export const ESP_TYPE_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+/** The data partition's type: "Linux filesystem data", 0FC63DAF-8483-4772-8E79-3D69D8477DE4 (the type every Linux tool expects for a file system of its own). */
+export const LINUX_DATA_TYPE_GUID = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/** The name (the GPT's PARTLABEL, which the kernel shows as PARTNAME in sysfs) by which the init finds the data partition. */
+export const DATA_PARTITION_NAME = "bootfile-data";
 
 /** "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" to the 16 bytes of the on-disk (mixed endian) form. */
 export function guidBytes(guid: string): Uint8Array {
@@ -53,6 +57,8 @@ export interface GptOptions {
   partitionGuid: string;
   /** The partition's name (up to 36 UTF-16 units). */
   name?: string;
+  /** A second partition right after the first: its size in sectors (a multiple of 2048), its GUID and its name (default `DATA_PARTITION_NAME`). Its type is `LINUX_DATA_TYPE_GUID`. */
+  data?: { sectors: number; guid: string; name?: string };
 }
 
 export interface GptLayout {
@@ -61,6 +67,9 @@ export interface GptLayout {
   /** LBA of the first and last sector of the partition. */
   firstLba: number;
   lastLba: number;
+  /** The same for the data partition, when there is one. */
+  dataFirstLba?: number;
+  dataLastLba?: number;
   /** LBA of the first and last usable sector (the partition fits between). */
   firstUsable: number;
   lastUsable: number;
@@ -101,12 +110,16 @@ function buildHeader(my: number, alt: number, firstUsable: number, lastUsable: n
   return h;
 }
 
-/** The protective MBR, the GPT headers and the entry arrays for a disk with one ESP. */
+/** The protective MBR, the GPT headers and the entry arrays for a disk with one ESP and optionally a data partition. */
 export function buildGpt(o: GptOptions): GptLayout {
   if (!Number.isInteger(o.partitionSectors) || o.partitionSectors <= 0 || o.partitionSectors % FIRST_LBA !== 0) {
     throw new BootfileError("gpt_alignment", `the partition is ${o.partitionSectors} sectors; it must be a whole number of mebibytes (a multiple of ${FIRST_LBA} sectors of ${SECTOR} bytes) so that it starts and ends on a 1 MiB boundary.`);
   }
-  const total = gptTotalSectors(o.partitionSectors);
+  const d = o.data;
+  if (d && (!Number.isInteger(d.sectors) || d.sectors <= 0 || d.sectors % FIRST_LBA !== 0)) {
+    throw new BootfileError("gpt_alignment", `the data partition is ${d.sectors} sectors; it must be a whole number of mebibytes (a multiple of ${FIRST_LBA} sectors of ${SECTOR} bytes).`);
+  }
+  const total = gptTotalSectors(o.partitionSectors + (d?.sectors ?? 0));
   const firstLba = FIRST_LBA;
   const lastLba = FIRST_LBA + o.partitionSectors - 1;
   const firstUsable = 2 + ENTRY_ARRAY_SECTORS; // 34
@@ -115,15 +128,28 @@ export function buildGpt(o: GptOptions): GptLayout {
   if (name.length > 36) throw new BootfileError("gpt_name", `the partition name "${name}" is longer than the 36 characters a GPT entry holds.`);
 
   const entries = new Uint8Array(ENTRY_COUNT * ENTRY_SIZE);
-  entries.set(guidBytes(ESP_TYPE_GUID), 0);
-  entries.set(guidBytes(o.partitionGuid), 16);
-  putU64(entries, 32, firstLba);
-  putU64(entries, 40, lastLba);
-  putU64(entries, 48, 0); // attributes: none (not "required", not "no block IO protocol")
-  for (let i = 0; i < name.length; i++) {
-    const c = name.charCodeAt(i);
-    entries[56 + i * 2] = c & 255;
-    entries[57 + i * 2] = c >>> 8;
+  const putEntry = (n: number, type: string, guid: string, first: number, last: number, label: string): void => {
+    const at = n * ENTRY_SIZE;
+    entries.set(guidBytes(type), at);
+    entries.set(guidBytes(guid), at + 16);
+    putU64(entries, at + 32, first);
+    putU64(entries, at + 40, last);
+    putU64(entries, at + 48, 0); // attributes: none (not "required", not "no block IO protocol")
+    for (let i = 0; i < label.length; i++) {
+      const c = label.charCodeAt(i);
+      entries[at + 56 + i * 2] = c & 255;
+      entries[at + 57 + i * 2] = c >>> 8;
+    }
+  };
+  putEntry(0, ESP_TYPE_GUID, o.partitionGuid, firstLba, lastLba, name);
+  let dataFirstLba: number | undefined;
+  let dataLastLba: number | undefined;
+  if (d) {
+    const dname = d.name ?? DATA_PARTITION_NAME;
+    if (dname.length > 36) throw new BootfileError("gpt_name", `the partition name "${dname}" is longer than the 36 characters a GPT entry holds.`);
+    dataFirstLba = lastLba + 1;
+    dataLastLba = dataFirstLba + d.sectors - 1;
+    putEntry(1, LINUX_DATA_TYPE_GUID, d.guid, dataFirstLba, dataLastLba, dname);
   }
   const entriesCrc = crc32(entries);
   const disk = guidBytes(o.diskGuid);
@@ -149,5 +175,5 @@ export function buildGpt(o: GptOptions): GptLayout {
   const tail = new Uint8Array(TAIL_SECTORS * SECTOR);
   tail.set(entries, (TAIL_SECTORS - 1 - ENTRY_ARRAY_SECTORS) * SECTOR);
   tail.set(backup, (TAIL_SECTORS - 1) * SECTOR);
-  return { totalSectors: total, firstLba, lastLba, firstUsable, lastUsable, head, tail };
+  return { totalSectors: total, firstLba, lastLba, ...(dataFirstLba !== undefined ? { dataFirstLba, dataLastLba: dataLastLba! } : {}), firstUsable, lastUsable, head, tail };
 }

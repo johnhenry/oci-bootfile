@@ -43,6 +43,20 @@ describe("reading an image", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("the volumes an image declares (the keys of Volumes) are read; none and null give none", async () => {
+    const withVolumes: TestImage = { ...IMG, config: { ...IMG.config, Volumes: { "/var/lib/data": {}, "/srv/uploads": {} } } };
+    const a = await viaDir(withVolumes);
+    const img = await readImage(a);
+    expect(img.config.volumes).toEqual(["/var/lib/data", "/srv/uploads"]);
+    await img.close();
+    const b = await viaDir({ ...IMG, config: { ...IMG.config, Volumes: null } });
+    const none = await readImage(b);
+    expect(none.config.volumes).toBeUndefined();
+    await none.close();
+    rmSync(a, { recursive: true, force: true });
+    rmSync(b, { recursive: true, force: true });
+  });
+
   it("a docker save / podman save archive (manifest.json, <hex>.json, <id>/layer.tar)", async () => {
     const dir = tempDir("bootfile-test-");
     const file = join(dir, "img.tar");
