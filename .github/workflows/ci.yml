@@ -30,6 +30,61 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  depmod-compare:
+    name: TypeScript depmod against depmod -b (Debian amd64, cloud amd64 and arm64 kernels)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-audit --no-fund
+      - name: install kmod (depmod)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends kmod
+          dpkg-query -W kmod | tee -a "$GITHUB_STEP_SUMMARY"
+          depmod --version | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/debian/debs
+          key: debs-depmod-${{ hashFiles('ci/packages.tsv') }}
+      - name: fetch the pinned kernel packages (Debian snapshot, sha256 checked)
+        run: |
+          mkdir -p .cache/debian/debs logs
+          for a in amd64 amd64-cloud arm64; do ci/fetch-packages.sh $a .cache/debian; done
+      - name: depmod -b on a copy of each module tree (the packages ship no modules.dep)
+        run: |
+          roots=
+          for src in .cache/debian/linux-image-*-unsigned; do
+            rel=$(ls "$src/usr/lib/modules")
+            dest=.cache/kroot/$(basename "$src")
+            mkdir -p "$dest/lib"
+            cp -a "$src/usr/lib/modules" "$dest/lib/modules"
+            ls "$dest/lib/modules/$rel" | tee logs/ls-$rel.txt
+            test ! -e "$dest/lib/modules/$rel/modules.dep"
+            depmod -b "$dest" "$rel"
+            echo "$rel: depmod wrote $(grep -c . "$dest/lib/modules/$rel/modules.dep") lines of modules.dep and $(grep -c '^alias ' "$dest/lib/modules/$rel/modules.alias") alias lines" | tee -a logs/depmod.txt
+            roots="$roots:$PWD/$dest/lib/modules/$rel"
+          done
+          echo "DEPMOD_COMPARE=${roots#:}" >> "$GITHUB_ENV"
+          cat logs/depmod.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: the TypeScript depmod reads every module and its output is compared with depmod -b's
+        run: |
+          set -o pipefail
+          echo '### TypeScript depmod against depmod -b (modules compared, dependency lists and alias lines matched)' >> "$GITHUB_STEP_SUMMARY"
+          node --test test/depmod-compare.test.ts 2>&1 | tee logs/depmod-compare.txt
+      - name: upload the logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: depmod-compare-logs
+          path: logs/
+          if-no-files-found: warn
+
   boot-x86_64:
     name: boot proof, x86-64 (QEMU and OVMF)
     needs: check
@@ -78,7 +133,7 @@ jobs:
           grep -E 'CONFIG_CMDLINE' "$KCONFIG" | tee -a logs/kernel-config.txt || true
           { echo '### kernel configuration (Debian linux-image, amd64)'; echo '```'; cat logs/kernel-config.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: the kernels' module directories (Debian's unsigned packages ship no modules.dep, so depmod writes it)
+      - name: the kernels' module directories (Debian's unsigned packages ship no modules.dep: the cloud kernel's gets one from depmod -b, the generic kernel's is left without, so the disk writer's TypeScript depmod works it out)
         run: |
           for pkg in "linux-image-*+deb13-amd64-unsigned" "linux-image-*-cloud-amd64-unsigned"; do
             src=$(ls -d .cache/debian/$pkg)
@@ -86,9 +141,15 @@ jobs:
             dest=.cache/kroot/$rel
             mkdir -p "$dest/lib"
             cp -a "$src/usr/lib/modules" "$dest/lib/modules"
-            depmod -b "$dest" "$rel"
+            case $pkg in
+              *cloud*)
+                depmod -b "$dest" "$rel"
+                echo "$rel $(grep -c . "$dest/lib/modules/$rel/modules.dep") lines in modules.dep, $(grep -c . "$dest/lib/modules/$rel/modules.alias") in modules.alias (written by depmod -b)" | tee -a logs/modules.txt;;
+              *)
+                test ! -e "$dest/lib/modules/$rel/modules.dep"
+                echo "$rel: no modules.dep and no depmod -b; $(find "$dest/lib/modules/$rel" -name '*.ko*' | wc -l) module files, modules.builtin has $(grep -c . "$dest/lib/modules/$rel/modules.builtin") lines (the TypeScript depmod runs when the disk is built)" | tee -a logs/modules.txt;;
+            esac
             ls "$dest/lib/modules/$rel" | head -20
-            echo "$rel $(grep -c . "$dest/lib/modules/$rel/modules.dep") lines in modules.dep, $(grep -c . "$dest/lib/modules/$rel/modules.alias") in modules.alias" | tee -a logs/modules.txt
             case $pkg in *cloud*) echo "CLOUD_MODULES=$PWD/$dest/lib/modules/$rel" >> "$GITHUB_ENV";; *) echo "MODULES=$PWD/$dest/lib/modules/$rel" >> "$GITHUB_ENV";; esac
           done
           grep -E 'MODULE_COMPRESS|MODULE_DECOMPRESS' "$KCONFIG" | tee -a logs/modules.txt
@@ -191,6 +252,14 @@ jobs:
               --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-FETCH $(wget -q -T 15 -O - http://10.0.2.2:8000/probe.txt); echo BOOTFILE-NET-END"]' \
               -o work/e-$flavour.img 2> logs/e-$flavour-build.txt
             grep -E '"(release|files|bytes|names|autoload)"' logs/e-$flavour-build.txt | head -5; grep -E 'initramfs' -A4 logs/e-$flavour-build.txt | head -8
+            if [ $flavour = generic ]; then
+              # no modules.dep in this tree: the dependency graph and the alias table come from the TypeScript depmod
+              if grep -q 'no modules.dep was given: the dependencies and aliases were read from the' "logs/e-$flavour-build.txt"; then
+                grep -o 'no modules.dep was given[^"]*' "logs/e-$flavour-build.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+              else echo "the generic kernel's disk was expected to use the TypeScript depmod"; status=1; fi
+            else
+              ! grep -q 'no modules.dep was given' "logs/e-$flavour-build.txt" || { echo "the cloud kernel's disk used no depmod -b output"; status=1; }
+            fi
             for model in virtio-net-pci e1000; do
               echo "== kernel $flavour, NIC model $model"
               rc=0; ci/qemu-boot.sh x86_64 work/e-$flavour.img "logs/e-$flavour-$model.log" 300 -nic "user,model=$model" || rc=$?
@@ -218,6 +287,7 @@ jobs:
             --console ttyS0,115200 --on-exit poweroff --network none --data 64M --volume /var/lib/bootdata --volume /etc/apk --plan \
             --command "$CMD" -o work/h.img 2> logs/h-build.txt
           cat logs/h-build.txt | grep -E '"data"' -A8 | head -14
+          grep -q 'no modules.dep was given: the dependencies and aliases were read from the' logs/h-build.txt && echo "case (h) used the TypeScript depmod" || { echo "case (h) was expected to use the TypeScript depmod"; status=1; }
           sgdisk -v work/h.img | tee logs/h-sgdisk.txt; sgdisk -p work/h.img | tee -a logs/h-sgdisk.txt
           grep -q 'No problems found' logs/h-sgdisk.txt
           start=$(sgdisk -i 2 work/h.img | sed -n 's/^First sector: \([0-9]*\).*/\1/p'); count=$(sgdisk -i 2 work/h.img | sed -n 's/^Partition size: \([0-9]*\) sectors.*/\1/p')

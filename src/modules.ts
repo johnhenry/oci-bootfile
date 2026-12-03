@@ -4,13 +4,16 @@
 // files (the init's busybox then needs no decompression support) and describes what the init script has to do: which modules to load, in which order, and which hardware
 // (by `modalias`) makes a module worth loading.
 //
-// Inputs and what they must hold: `modules.dep` is required (it is what `depmod` writes; Debian's kernel packages without a `-signed` suffix ship the files but not that index, so run
-// `depmod -b <root> <release>` on the unpacked tree first). `modules.alias` is read when present (it says which hardware a module serves), `modules.builtin` too (a module that is built into
-// the kernel needs nothing). Files may be `.ko`, `.ko.xz` (decoded here, see xz.ts) or `.ko.gz`; `.ko.zst` is refused in words.
+// Inputs and what they must hold: EITHER a prepared `modules.dep` (what `depmod` writes; with `modules.alias`, which says which hardware a module serves) OR nothing but the list of module
+// files, in which case the TypeScript depmod (depmod.ts) reads each module's `.modinfo` and works out the same graph and alias table. Debian's `-unsigned` kernel packages ship the files
+// and `modules.builtin` but no `modules.dep`, which is why the second way exists: a page cannot run `depmod`. `modules.builtin` is read when present (a module that is built into the kernel
+// needs nothing and is not an error when asked for or named as a dependency). Files may be `.ko`, `.ko.xz` (decoded here, see xz.ts) or `.ko.gz`; `.ko.zst` is refused in words.
 //
 // The order modules are loaded in is worked out here from the dependency lists, not taken from the order of a line in `modules.dep` (which tools read back to front): a module's
 // dependencies come before it. Soft dependencies (`modules.softdep`) and module parameters are not read.
 import type { CpioEntry } from "./cpio.ts";
+import { COMPRESSED, depmod, moduleName, normalizeName } from "./depmod.ts";
+import type { ModuleTree } from "./depmod.ts";
 import { BootfileError } from "./errors.ts";
 import type { ModuleScript } from "./init.ts";
 import { xzDecode } from "./xz.ts";
@@ -19,11 +22,13 @@ import { xzDecode } from "./xz.ts";
 export interface ModuleSource {
   /** The kernel release, the name of the directory under /lib/modules ("6.12.117+deb13-amd64"). */
   release: string;
-  /** The text of `modules.dep`. */
-  dep: string;
-  /** The text of `modules.alias` (optional; without it modules can only be loaded by name). */
+  /** The text of a prepared `modules.dep`. Absent: the dependencies and aliases are worked out from the module files by the TypeScript depmod (depmod.ts), which needs `files`. */
+  dep?: string | undefined;
+  /** The module files, as paths relative to the module directory ("kernel/drivers/net/virtio_net.ko.xz"): every `.ko`, `.ko.xz` or `.ko.gz` in it. Needed when `dep` is absent, ignored when it is given. */
+  files?: string[] | undefined;
+  /** The text of `modules.alias` (optional; used with a prepared `modules.dep`; without `dep` the aliases come from the modules themselves). */
   alias?: string | undefined;
-  /** The text of `modules.builtin` (optional). */
+  /** The text of `modules.builtin` (optional; Debian's kernel packages ship it): names of drivers built into the kernel, which need no module. */
   builtin?: string | undefined;
   /** The bytes of a module file, `path` being as `modules.dep` writes it ("kernel/drivers/net/virtio_net.ko.xz"). */
   read(path: string): Promise<Uint8Array>;
@@ -61,26 +66,11 @@ export const DEFAULT_STORAGE_MODULES = ["virtio_blk", "virtio_scsi", "nvme", "ah
 
 const SAFE_PATH = /^[A-Za-z0-9_.+@,/-]+$/;
 const SAFE_PATTERN = /^[A-Za-z0-9_.+@,:*?[\]-]+$/;
-const COMPRESSED = /\.(xz|gz|zst)$/;
+export { moduleName, normalizeName };
+export type { ModuleTree };
 
-/** The module name of a file path: its base name without `.ko` and compression suffixes, `-` written `_`. */
-export function moduleName(path: string): string {
-  const base = path.slice(path.lastIndexOf("/") + 1).replace(COMPRESSED, "").replace(/\.ko$/, "");
-  return base.replace(/-/g, "_");
-}
-
-export const normalizeName = (n: string): string => n.replace(/-/g, "_");
-
-export interface ModuleTree {
-  /** Each module path (as in modules.dep) with the paths of everything it needs (as written there). */
-  deps: Map<string, string[]>;
-  byName: Map<string, string>;
-  builtin: Set<string>;
-  /** `alias pattern name` lines: [pattern, module name]. */
-  aliases: [string, string][];
-}
-
-export function parseModules(src: Pick<ModuleSource, "dep" | "alias" | "builtin">): ModuleTree {
+/** The text of a prepared `modules.dep` (and `modules.alias`, `modules.builtin`) as the structure the rest reads. */
+export function parseModules(src: { dep: string; alias?: string | undefined; builtin?: string | undefined }): ModuleTree {
   const deps = new Map<string, string[]>();
   const byName = new Map<string, string>();
   for (const raw of src.dep.split("\n")) {
@@ -140,8 +130,23 @@ async function unpack(src: ModuleSource, path: string): Promise<Uint8Array> {
 /** Pick the modules, read and unpack them, and describe the init script's part. */
 export async function planModules(src: ModuleSource, req: ModuleRequest): Promise<ModulePlan> {
   if (!/^[A-Za-z0-9_.+-]+$/.test(src.release)) throw new BootfileError("modules_bad_release", `the kernel release ${JSON.stringify(src.release)} must be letters, digits and . _ + - only.`);
-  const tree = parseModules(src);
   const notes: string[] = [];
+  let tree: ModuleTree;
+  if (src.dep !== undefined) {
+    tree = parseModules({ dep: src.dep, alias: src.alias, builtin: src.builtin });
+  } else {
+    // no prepared index: read every module's .modinfo and work the graph out here (one file at a time, so the whole kernel's modules are never in memory together)
+    const files = src.files;
+    if (files === undefined || files.length === 0) throw new BootfileError("modules_no_index", "the module directory has no modules.dep and no list of module files, so there is nothing to work the dependencies out from. Give `files` (every .ko, .ko.xz or .ko.gz in it) or a prepared modules.dep.");
+    const unpacked = (async function* () {
+      for (const path of files) yield { path, data: await unpack(src, path) };
+    })();
+    const r = await depmod(unpacked, { builtin: src.builtin });
+    tree = r.tree;
+    notes.push(`no modules.dep was given: the dependencies and aliases were read from the ${r.info.size} modules' own .modinfo sections (${r.tree.aliases.length} aliases).`);
+    notes.push(...r.notes.slice(0, 20));
+    if (r.notes.length > 20) notes.push(`... and ${r.notes.length - 20} more notes from reading the modules.`);
+  }
   const included = new Map<string, string>(); // path -> name, in load order
   const chains = new Map<string, string[]>(); // name -> unpacked paths, dependencies first
   const resolve = (names: string[] | undefined, optional: boolean, why: string): string[] => {
