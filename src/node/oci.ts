@@ -130,7 +130,7 @@ function checkDigest(digest: string, bytes: Uint8Array, what: string): void {
 interface Descriptor { mediaType?: string; digest: string; size?: number; platform?: { architecture?: string; os?: string }; annotations?: Record<string, string>; urls?: string[] }
 interface OciManifest { config: Descriptor; layers: Descriptor[]; mediaType?: string }
 interface OciIndex { manifests: Descriptor[] }
-interface OciConfig { architecture?: string; os?: string; config?: { Entrypoint?: string[] | null; Cmd?: string[] | null; Env?: string[] | null; WorkingDir?: string; User?: string } }
+interface OciConfig { architecture?: string; os?: string; config?: { Entrypoint?: string[] | null; Cmd?: string[] | null; Env?: string[] | null; WorkingDir?: string; User?: string; Volumes?: Record<string, unknown> | null } }
 
 const isIndex = (d: Descriptor, doc: unknown): boolean =>
   /\.(index\.v1|manifest\.list\.v2)\+json$/.test(d.mediaType ?? "") || (Array.isArray((doc as OciIndex).manifests) && (doc as OciManifest).layers === undefined);
@@ -164,7 +164,7 @@ function toConfig(c: OciConfig): { config: ImageConfig; architecture: string | u
   const k = c.config ?? {};
   return {
     architecture: c.architecture,
-    config: { entrypoint: k.Entrypoint ?? undefined, cmd: k.Cmd ?? undefined, env: k.Env ?? undefined, workingDir: k.WorkingDir || undefined, user: k.User || undefined },
+    config: { entrypoint: k.Entrypoint ?? undefined, cmd: k.Cmd ?? undefined, env: k.Env ?? undefined, workingDir: k.WorkingDir || undefined, user: k.User || undefined, volumes: k.Volumes ? Object.keys(k.Volumes) : undefined },
   };
 }
 

@@ -25,6 +25,12 @@ usage: oci-bootfile <image> --kernel <file> -o <disk.img> [options]
   --load-module <name>      load this module at start (repeatable; needs --modules)
   --autoload-module <name>  load this module when its hardware is present (repeatable; needs --modules)
   --no-default-modules      do not add the default network card modules
+  --data <size>        add a data partition of this size (256M, 1G, bytes): the volumes below survive a restart on it. It is formatted (ext2) on first boot
+                       and needs --busybox; with a kernel whose drivers are modules it needs --modules too. Default 256M when only --volume is given
+  --volume <path>      keep this path on the data partition (repeatable), besides the image's own volumes
+  --no-image-volumes   do not use the volumes the image declares
+  --data-optional      start the command even when the data partition cannot be used (default: it is not started)
+  --data-wait <s>      seconds to wait for the data partition to appear (default 20)
   --arch <arch>        x86_64 or aarch64 (default: the image's architecture)
   -o, --output <file>  where to write the disk image (required)
 
@@ -51,6 +57,7 @@ async function main(): Promise<void> {
       method: { type: "string" }, console: { type: "string", multiple: true }, command: { type: "string" }, env: { type: "string", multiple: true }, user: { type: "string" },
       workdir: { type: "string" }, hostname: { type: "string" }, network: { type: "string" }, "on-exit": { type: "string" }, "extra-cmdline": { type: "string" },
       modules: { type: "string" }, "load-module": { type: "string", multiple: true }, "autoload-module": { type: "string", multiple: true }, "no-default-modules": { type: "boolean" },
+      data: { type: "string" }, volume: { type: "string", multiple: true }, "no-image-volumes": { type: "boolean" }, "data-optional": { type: "boolean" }, "data-wait": { type: "string" },
       compression: { type: "string" }, plan: { type: "boolean" }, help: { type: "boolean", short: "h" },
     },
   });
@@ -83,6 +90,21 @@ async function main(): Promise<void> {
     try { c = JSON.parse(values.command); } catch { c = undefined; }
     if (!Array.isArray(c) || c.length === 0 || !c.every((x) => typeof x === "string")) fail("--command must be a JSON array of strings, for example '[\"sh\",\"-c\",\"echo hi\"]'.");
     options.command = c as string[];
+  }
+
+  const sizeOf = (name: string, v: string): number => {
+    const m = /^(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?$/i.exec(v.trim());
+    if (!m) return fail(`--${name} must be a size such as 256M, 1G or a number of bytes.`);
+    return Math.round(Number(m[1]) * 1024 ** ["", "K", "M", "G", "T"].indexOf(m[2]!.toUpperCase()));
+  };
+  if (values.data !== undefined || values.volume?.length) {
+    options.data = {
+      ...(values.data ? { bytes: sizeOf("data", values.data) } : {}),
+      ...(values.volume?.length ? { volumes: values.volume } : {}),
+      ...(values["no-image-volumes"] ? { imageVolumes: false } : {}),
+      ...(values["data-optional"] ? { required: false } : {}),
+      ...(values["data-wait"] !== undefined ? { waitSeconds: Number(values["data-wait"]) } : {}),
+    };
   }
 
   const read = async (p: string | undefined): Promise<Uint8Array | undefined> => (p === undefined ? undefined : new Uint8Array(await readFile(p)));

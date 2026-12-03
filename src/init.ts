@@ -176,6 +176,19 @@ export interface ModuleScript {
   autoload: { name: string; patterns: string[] }[];
 }
 
+/** The data partition and the paths that live on it (see `renderDataMount`). */
+export interface DataScript {
+  /** Absolute paths inside the image that are bind-mounted from the data partition: the image's `Volumes` and the ones the caller named. Parents come before what is under them. */
+  volumes: string[];
+  /** When the data partition cannot be found or mounted: true stops the command from starting (it would write to RAM and lose it), false starts it anyway. */
+  required: boolean;
+  /** Seconds to wait for the partition to appear (a USB stick takes a moment). */
+  waitSeconds: number;
+}
+
+/** Where the data partition is mounted in the running system. */
+export const DATA_MOUNT = "/.bootfile/data";
+
 export interface ScriptOptions {
   hostname: string;
   network: NetworkMode;
@@ -184,7 +197,89 @@ export interface ScriptOptions {
   askSeconds: number;
   /** Kernel modules to load before the network is brought up. */
   modules?: ModuleScript | undefined;
+  /** A data partition to find, mount (formatting it on first use) and bind the volumes from. */
+  data?: DataScript | undefined;
 }
+
+/**
+ * The part of the init script that finds the data partition, makes it usable and binds the volume paths onto it.
+ *
+ *  - FIND: the partition whose GPT name is `bootfile-data` (the kernel shows it as `PARTNAME=` in `/sys/class/block/<dev>/uevent`), or the device named by `bootfile.data=<device>` on the kernel
+ *    command line. It is waited for up to `waitSeconds`, loading more modules by hardware while it does (a USB stick appears late).
+ *  - MOUNT or FORMAT: an existing ext2/ext4 file system is mounted as it is. If that fails and the first 1 MiB of the partition is all zero bytes (as the file leaves it), `mke2fs` makes
+ *    an ext2 file system on it, once. If it fails and the partition is NOT empty, nothing is written: the partition may hold something that matters.
+ *  - BIND: for each volume path, `<data>/volumes<path>` is made if it is not there yet (a copy of the image's own directory at that path, owner, mode and all, so the first boot starts
+ *    from what the image ships; an empty directory if the image has none), by copying to a scratch name and renaming, so that a power cut leaves no half copy; then it is bind-mounted over the path.
+ * `root` is a prefix for every path the block touches; it is empty on the machine and a scratch directory in the tests.
+ */
+export function renderDataMount(d: DataScript, root = ""): string[] {
+  const data = `${root}${DATA_MOUNT}`;
+  const L: string[] = [
+    `DATA=${shQuote(data)}`,
+    "data_ok=0",
+    "data_dev=",
+    "forced=",
+    `for w in $($bb cat ${root}/proc/cmdline); do case "$w" in bootfile.data=*) forced=\${w#bootfile.data=};; esac; done`,
+    "find_data() {",
+    `  for u in ${root}/sys/class/block/*/uevent; do`,
+    '    [ -r "$u" ] || continue',
+    "    pn=; dn=",
+    '    while read -r l; do case "$l" in PARTNAME=*) pn=${l#PARTNAME=};; DEVNAME=*) dn=${l#DEVNAME=};; esac; done < "$u"',
+    `    if [ "$pn" = ${DATA_PARTNAME_WORD} ] && [ -e "${root}/dev/$dn" ]; then data_dev=${root}/dev/$dn; return 0; fi`,
+    "  done",
+    "  return 1",
+    "}",
+    "w=0",
+    "while :; do",
+    '  if [ -n "$forced" ]; then [ -e "$forced" ] && data_dev=$forced; else find_data; fi',
+    '  [ -n "$data_dev" ] && break',
+    `  [ $w -ge ${d.waitSeconds} ] && break`,
+    "  command -v settle_modules >/dev/null 2>&1 && settle_modules",
+    "  $bb sleep 1",
+    "  w=$((w + 1))",
+    "done",
+    'if [ -z "$data_dev" ]; then',
+    '  say "data partition: none found (waited ${w}s for a partition named bootfile-data; the kernel needs the driver of the disk it is on)"',
+    "else",
+    '  $bb mkdir -p "$DATA"',
+    '  if $bb mount -t ext2 "$data_dev" "$DATA" 2>/dev/null || $bb mount -t ext4 "$data_dev" "$DATA" 2>/dev/null; then',
+    '    say "data partition $data_dev: mounted, it already holds a file system"',
+    "    data_ok=1",
+    "  else",
+    '    nz=$($bb dd if="$data_dev" bs=65536 count=16 2>/dev/null | $bb tr -d "\\000" | $bb wc -c)',
+    "    if [ $nz -eq 0 ]; then",
+    '      say "data partition $data_dev is empty: making an ext2 file system on it (first boot)"',
+    '      if $bb mke2fs -F -m 0 -b 4096 -L bootfile-data "$data_dev" >/tmp/mkfs.out 2>&1; then',
+    '        if $bb mount -t ext2 "$data_dev" "$DATA" 2>/tmp/mount.err || $bb mount -t ext4 "$data_dev" "$DATA" 2>>/tmp/mount.err; then say "data partition $data_dev: formatted and mounted"; data_ok=1; else say "data partition: formatted but cannot be mounted: $($bb cat /tmp/mount.err) (the kernel needs the ext2 or ext4 module)"; fi',
+    '      else say "data partition: mke2fs failed: $($bb cat /tmp/mkfs.out)"; fi',
+    "    else",
+    '      say "data partition $data_dev holds something that is not a file system this kernel can mount; NOT formatting it (it is not empty)"',
+    "    fi",
+    "  fi",
+    "fi",
+    "mount_volume() {",
+    '  src="$DATA/volumes$1"',
+    '  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then say "volume $1 is not a directory in the image; not using the data partition for it"; return 1; fi',
+    '  if [ ! -d "$src" ]; then',
+    '    tmp="$DATA/.seed"',
+    '    $bb rm -rf "$tmp"; $bb mkdir -p "$tmp"',
+    '    if [ -d "$1" ]; then $bb cp -a "$1" "$tmp/v"; else $bb mkdir -p "$tmp/v"; fi',
+    '    if $bb mkdir -p "${src%/*}" && $bb mv "$tmp/v" "$src"; then say "volume $1: new on the data partition, started from the files the image has there"; else say "volume $1: could not be made on the data partition"; $bb rm -rf "$tmp"; return 1; fi',
+    '    $bb rm -rf "$tmp"',
+    "  fi",
+    '  $bb mkdir -p "$1"',
+    '  if $bb mount -o bind "$src" "$1"; then say "volume $1: on the data partition"; else say "volume $1: the bind mount failed"; return 1; fi',
+    "}",
+    'if [ "$data_ok" = 1 ]; then',
+    "  :",
+  ];
+  for (const v of d.volumes) L.push(`  mount_volume ${shQuote(root + v)} || data_ok=0`);
+  L.push("fi");
+  L.push(d.required ? 'data_required=1' : 'data_required=0');
+  return L;
+}
+const DATA_PARTNAME_WORD = "bootfile-data";
+export { DATA_PARTNAME_WORD };
 
 /**
  * The part of the init script that loads kernel modules: a function that loads one `.ko` once, a table of each name's files in load order, and a scan of the devices the kernel found
@@ -283,13 +378,27 @@ export function renderInitScript(spec: RunSpec, o: ScriptOptions): string {
       "fi",
     );
   }
+  if (o.data) add(...renderDataMount(o.data));
   add(
     'case " $($bb cat /proc/cmdline) " in *" bootfile.shell "*) say "bootfile.shell is on the kernel command line: a shell first"; $tty $bb sh;; esac',
     `$bb mkdir -p ${shQuote(spec.workingDir)}`,
     `cd ${shQuote(spec.workingDir)} || say "cannot enter the working directory"`,
     `say ${shQuote("starting " + JSON.stringify(spec.argv))}`,
-    renderLaunch(spec, { bb: "$bb", tty: "$tty" }),
-    "rc=$?",
+  );
+  if (o.data) {
+    add(
+      'if [ "$data_ok" = 1 ] || [ "$data_required" = 0 ]; then',
+      "  " + renderLaunch(spec, { bb: "$bb", tty: "$tty" }),
+      "  rc=$?",
+      "else",
+      '  say "NOT starting the command: the data partition it needs is not usable (it would write to memory and lose it)"',
+      "  rc=1",
+      "fi",
+    );
+  } else {
+    add(renderLaunch(spec, { bb: "$bb", tty: "$tty" }), "rc=$?");
+  }
+  add(
     "cd /",
     'say "the command exited with status $rc"',
   );
@@ -303,8 +412,13 @@ export function renderInitScript(spec: RunSpec, o: ScriptOptions): string {
   } else if (o.onExit === "shell") {
     add('say "starting a shell; leave it to power off"', "$tty $bb sh");
   }
+  add("$bb sync");
+  if (o.data) {
+    // leave the data partition clean: the volumes first (last bound first), then the file system itself; best effort, a busy mount is left and said
+    for (const v of [...o.data.volumes].reverse()) add(`$bb umount ${shQuote(v)} 2>/dev/null`);
+    add('[ "$data_ok" = 1 ] && { $bb umount "$DATA" 2>/dev/null || say "the data partition is still in use and stays mounted (it was synced)"; }');
+  }
   add(
-    "$bb sync",
     'say "powering off"',
     "$bb poweroff -f",
     "# poweroff can fail on a machine without a way to switch itself off: stay here rather than exit (init must not exit)",

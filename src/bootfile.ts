@@ -20,13 +20,13 @@ import { BootfileError, sizeWords } from "./errors.ts";
 import { chooseVolumeSectors, fatDir, fatFile, planFat } from "./fat.ts";
 import type { FatNode } from "./fat.ts";
 import { MIB, SECTOR, FIRST_LBA, buildGpt, guidFromHash } from "./gpt.ts";
-import { DEFAULT_NIC_MODULES, planModules } from "./modules.ts";
+import { DEFAULT_NIC_MODULES, DEFAULT_STORAGE_MODULES, planModules } from "./modules.ts";
 import type { ModulePlan, ModuleSource } from "./modules.ts";
 import { HELPER_DIR, cmdlineWord, directCommand, joinCmdline, renderDhcpScript, renderInitScript, resolveProgram, runSpecOf } from "./init.ts";
 import type { ExitAction, NetworkMode } from "./init.ts";
 import { collectRootfs } from "./rootfs.ts";
 import type { FileWalk } from "./rootfs.ts";
-import { segmentStream, totalLength, bytes } from "./segments.ts";
+import { segmentStream, totalLength, bytes, zeros } from "./segments.ts";
 import type { Segment } from "./segments.ts";
 
 export type BootMethod = "loader" | "stub";
@@ -68,6 +68,8 @@ export interface BootfileOptions {
   timestamp?: number;
   /** Kernel modules for the initramfs (needs `modules` in the input and the init helper). */
   modules?: ModuleOptions;
+  /** A second partition for data that survives a restart (needs the init helper, and a kernel that can read the disk and mount ext2 or ext4: see modules). Absent: no data partition. */
+  data?: DataOptions;
   /** Free space left in the partition after its contents. Default 8 MiB. */
   slackBytes?: number;
   /** The partition is never smaller than this. Default 16 MiB. */
@@ -77,6 +79,19 @@ export interface BootfileOptions {
   /** GUIDs (8-4-4-4-12). Default: derived from what the disk holds, so the same inputs give the same disk. */
   diskGuid?: string;
   partitionGuid?: string;
+}
+
+export interface DataOptions {
+  /** Size of the data partition in bytes, rounded up to a whole MiB. Default 256 MiB (`DEFAULT_DATA_BYTES`), at least 16 MiB. The file is that much bigger. */
+  bytes?: number;
+  /** Paths inside the image to keep on the data partition, besides the image's own `Volumes`. */
+  volumes?: string[];
+  /** Also keep the image's declared `Volumes` (default true). */
+  imageVolumes?: boolean;
+  /** Default true: when the partition cannot be found or mounted the command is not started. False starts it anyway (what it writes to the volume paths then goes to memory and is lost). */
+  required?: boolean;
+  /** Seconds the init waits for the partition to appear. Default 20. */
+  waitSeconds?: number;
 }
 
 export interface ModuleOptions {
@@ -113,6 +128,8 @@ export interface BootfilePlan {
   initramfs: { compression: Compression; members: number; unpackedBytes: number; bytes: number };
   /** The kernel modules put in the initramfs, when a module directory was given. */
   modules?: { release: string; files: number; bytes: number; names: string[]; load: string[]; autoload: string[] };
+  /** The data partition, when one was asked for. */
+  data?: { bytes: number; firstLba: number; partitionGuid: string; volumes: string[]; required: boolean };
   diskBytes: number;
   diskGuid: string;
   partitionGuid: string;
@@ -132,6 +149,10 @@ export interface BootDisk {
 
 /** The disk file is refused above this: 8 GiB (the partition is FAT32 with 4 KiB clusters at most, and no file on it can be 4 GiB). */
 export const DEFAULT_MAX_DISK_BYTES = 8 * 1024 * 1024 * 1024;
+export const DEFAULT_DATA_BYTES = 256 * MIB;
+export const MIN_DATA_BYTES = 16 * MIB;
+/** Paths a volume may not be: they are the machine's own or the helper's. */
+const RESERVED_VOLUMES = ["/proc", "/sys", "/dev", "/run", "/.bootfile", "/lib/modules"];
 export const DEFAULT_TIMESTAMP = 1704067200; // 2024-01-01T00:00:00Z
 const enc = new TextEncoder();
 
@@ -171,6 +192,16 @@ async function* gzipChunks(src: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8
   }
 }
 
+/** Whether `text` (ASCII) occurs in `b`. */
+function includesText(b: Uint8Array, text: string): boolean {
+  const t = enc.encode(text);
+  outer: for (let i = 0; i + t.length <= b.length; i++) {
+    for (let k = 0; k < t.length; k++) if (b[i + k] !== t[k]) continue outer;
+    return true;
+  }
+  return false;
+}
+
 const sha = (...parts: Uint8Array[]): Uint8Array => {
   const h = new Sha256();
   for (const p of parts) h.update(p);
@@ -183,7 +214,25 @@ function validateOptions(o: BootfileOptions): void {
   for (const c of o.consoles ?? []) if (!/^[A-Za-z0-9]+(,[0-9A-Za-z]+)?$/.test(c)) throw new BootfileError("bad_option", `the console ${JSON.stringify(c)} must look like "ttyS0,115200" or "tty0".`);
   if (o.extraCmdline !== undefined && /[\u0000-\u001f\u007f]/.test(o.extraCmdline)) throw new BootfileError("bad_option", "extraCmdline must not contain a newline or another control character.");
   if (o.timestamp !== undefined && (!Number.isInteger(o.timestamp) || o.timestamp < 315532800 || o.timestamp > 4354819199)) throw new BootfileError("bad_option", "timestamp must be a whole number of seconds from 1980 to 2107.");
+  const d = o.data;
+  if (d) {
+    if (d.bytes !== undefined && (!Number.isInteger(d.bytes) || d.bytes < MIN_DATA_BYTES || d.bytes > 2 ** 41)) throw new BootfileError("bad_option", `the data partition must be a whole number of bytes, at least ${MIN_DATA_BYTES / MIB} MiB (and the disk file must stay under maxDiskBytes).`);
+    if (d.waitSeconds !== undefined && (!Number.isInteger(d.waitSeconds) || d.waitSeconds < 0 || d.waitSeconds > 600)) throw new BootfileError("bad_option", "data waitSeconds must be a whole number of seconds from 0 to 600.");
+  }
   if (o.slackBytes !== undefined && (!Number.isInteger(o.slackBytes) || o.slackBytes < 0)) throw new BootfileError("bad_option", "slackBytes must be a whole number of bytes, 0 or more.");
+}
+
+/** A volume path as the init binds it: absolute, no empty, `.` or `..` part, no control character, not one of the machine's own directories. */
+export function normalizeVolume(p: string): string {
+  if (!p.startsWith("/")) throw new BootfileError("bad_volume", `the volume path ${JSON.stringify(p)} must be absolute (start with a slash).`);
+  if (/[\u0000-\u001f\u007f]/.test(p)) throw new BootfileError("bad_volume", `the volume path ${JSON.stringify(p)} contains a control character.`);
+  const parts = p.split("/").slice(1);
+  if (parts.at(-1) === "") parts.pop(); // one trailing slash is allowed
+  if (parts.length === 0) throw new BootfileError("bad_volume", 'the volume path "/" is the whole root; name a directory.');
+  if (parts.some((x) => x === "" || x === "." || x === "..")) throw new BootfileError("bad_volume", `the volume path ${JSON.stringify(p)} has an empty, "." or ".." part; write it in its plain form.`);
+  const n = "/" + parts.join("/");
+  for (const r of RESERVED_VOLUMES) if (n === r || n.startsWith(r + "/")) throw new BootfileError("bad_volume", `the volume path ${n} is inside ${r}, which the machine uses itself.`);
+  return n;
 }
 
 /** Make the disk: validate everything, read the image once to plan it (and once more to measure a compressed archive), and return the file's size and a way to stream it. */
@@ -230,6 +279,17 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
   tree.addIfAbsent({ path: "dev/console", kind: "char", mode: 0o600, uid: 0, gid: 0, mtime: timestamp, major: 5, minor: 1 }, timestamp);
   tree.addIfAbsent({ path: "dev/null", kind: "char", mode: 0o666, uid: 0, gid: 0, mtime: timestamp, major: 1, minor: 3 }, timestamp);
   const has = (abs: string): boolean => tree.lookup(abs)?.kind === "file";
+  // --- the data partition: which paths live on it ---
+  const dataOpt = o.data;
+  let dataVolumes: string[] = [];
+  if (dataOpt) {
+    if (!input.busybox) throw new BootfileError("data_needs_helper", "a data partition was asked for but there is no init helper (busybox) to find, format and mount it. Supply a static busybox.");
+    if (!includesText(input.busybox, "mke2fs")) throw new BootfileError("data_needs_mke2fs", "the busybox supplied has no mke2fs applet, so the empty data partition could never be formatted on first boot. Use a busybox with it (Debian's busybox-static has it).");
+    const paths = [...(dataOpt.imageVolumes === false ? [] : input.image.config.volumes ?? []), ...(dataOpt.volumes ?? [])].map(normalizeVolume);
+    dataVolumes = [...new Set(paths)].sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
+    if (dataVolumes.length === 0) notes.push("A data partition was asked for but no path is kept on it: the image declares no volumes and none were named. The partition is mounted at /.bootfile/data and nothing else uses it.");
+    if (!input.modules) notes.push("No module directory was supplied: the kernel must have the driver of the disk this machine boots from, and ext2 or ext4, built in for the data partition to be found and mounted.");
+  }
   let modulePlan: ModulePlan | undefined;
   if (input.modules) {
     if (!input.busybox) throw new BootfileError("modules_need_helper", "kernel modules were supplied but there is no init helper (busybox) to load them. Supply a static busybox, or leave the modules out and use a kernel with the drivers built in.");
@@ -238,7 +298,8 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     modulePlan = await planModules(input.modules, {
       load: mo.load,
       autoload: mo.autoload,
-      optionalAutoload: defaults && (o.network ?? "dhcp") === "dhcp" ? DEFAULT_NIC_MODULES : [],
+      optionalAutoload: [...(defaults && (o.network ?? "dhcp") === "dhcp" ? DEFAULT_NIC_MODULES : []), ...(dataOpt && defaults ? DEFAULT_STORAGE_MODULES : [])],
+      optionalLoad: dataOpt ? ["crc32c_generic", "ext2", "ext4"] : [],
     });
     notes.push(...modulePlan.notes);
   } else if (o.modules && ((o.modules.load?.length ?? 0) > 0 || (o.modules.autoload?.length ?? 0) > 0)) {
@@ -253,7 +314,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     tree.addIfAbsent(dirEntry(".bootfile"), timestamp);
     tree.addIfAbsent(fileEntry(".bootfile/busybox", input.busybox!, 0o755), timestamp);
     tree.addIfAbsent(
-      fileEntry(".bootfile/init", enc.encode(renderInitScript(spec, { hostname, network: o.network ?? "dhcp", onExit: o.onExit ?? "ask", askSeconds: o.askSeconds ?? 30, modules: modulePlan?.script })), 0o755),
+      fileEntry(".bootfile/init", enc.encode(renderInitScript(spec, { hostname, network: o.network ?? "dhcp", onExit: o.onExit ?? "ask", askSeconds: o.askSeconds ?? 30, modules: modulePlan?.script, data: dataOpt ? { volumes: dataVolumes, required: dataOpt.required !== false, waitSeconds: dataOpt.waitSeconds ?? 20 } : undefined })), 0o755),
       timestamp,
     );
     tree.addIfAbsent({ path: ".bootfile/sh", kind: "symlink", mode: 0o777, uid: 0, gid: 0, mtime: timestamp, target: "busybox" }, timestamp);
@@ -318,7 +379,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     treeHash.update(enc.encode(`${e.path}\0${e.kind}\0${e.mode}\0${e.uid}\0${e.gid}\0${e.mtime}\0${size}\0${e.target ?? ""}\n`));
   }
   const seed = sha(
-    enc.encode(JSON.stringify({ v: 1, arch, method, init, cmdline, compression, image: input.image.id ?? "", config: input.image.config, timestamp, initBytes, modules: modulePlan ? [modulePlan.release, ...modulePlan.files.map((f) => `${f.path}:${f.size}`)] : [] })),
+    enc.encode(JSON.stringify({ v: 1, arch, method, init, cmdline, compression, image: input.image.id ?? "", config: input.image.config, timestamp, initBytes, ...(dataOpt ? { data: [dataOpt.bytes ?? DEFAULT_DATA_BYTES, dataVolumes, dataOpt.required !== false] } : {}), modules: modulePlan ? [modulePlan.release, ...modulePlan.files.map((f) => `${f.path}:${f.size}`)] : [] })),
     treeHash.digest(),
     sha(input.kernel),
     input.loader ? sha(input.loader) : new Uint8Array(0),
@@ -352,13 +413,16 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
   const minSectors = Math.ceil((o.minEspBytes ?? 16 * MIB) / SECTOR);
   const volSectors = chooseVolumeSectors(rootDir, fatOpts, slack, FIRST_LBA, minSectors);
   const fat = planFat(rootDir, { ...fatOpts, totalSectors: volSectors });
-  const gpt = buildGpt({ partitionSectors: volSectors, diskGuid, partitionGuid });
+  const dataSectors = dataOpt ? Math.ceil((dataOpt.bytes ?? DEFAULT_DATA_BYTES) / MIB) * (MIB / SECTOR) : 0;
+  const dataGuid = guidFromHash(derive("data"));
+  const gpt = buildGpt({ partitionSectors: volSectors, diskGuid, partitionGuid, ...(dataOpt ? { data: { sectors: dataSectors, guid: dataGuid } } : {}) });
   const diskBytes = gpt.totalSectors * SECTOR;
   const maxDisk = o.maxDiskBytes ?? DEFAULT_MAX_DISK_BYTES;
   if (diskBytes > maxDisk) {
-    throw new BootfileError("too_big", `the disk file would be ${sizeWords(diskBytes)}, over the limit of ${sizeWords(maxDisk)} (the partition would be ${sizeWords(volSectors * SECTOR)}: the image unpacks to ${sizeWords(cplan.size)}). Use a smaller image, or raise maxDiskBytes if you mean it.`);
+    throw new BootfileError("too_big", `the disk file would be ${sizeWords(diskBytes)}, over the limit of ${sizeWords(maxDisk)} (the boot partition would be ${sizeWords(volSectors * SECTOR)}: the image unpacks to ${sizeWords(cplan.size)}${dataOpt ? `; the data partition is ${sizeWords(dataSectors * SECTOR)}` : ""}). Use a smaller image, or raise maxDiskBytes if you mean it.`);
   }
-  const segments: Segment[] = [bytes(gpt.head), ...fat.segments, bytes(gpt.tail)];
+  // the data partition is zeros: the init makes the file system on first boot (nothing here can run mkfs), and what zeros cost is only the size of the file
+  const segments: Segment[] = [bytes(gpt.head), ...fat.segments, ...(dataOpt ? [zeros(dataSectors * SECTOR)] : []), bytes(gpt.tail)];
   if (totalLength(segments) !== diskBytes) throw new Error(`bootfile: the segments add up to ${totalLength(segments)} bytes but the disk is ${diskBytes}`);
 
   const plan: BootfilePlan = {
@@ -370,6 +434,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     esp: { fat: fat.type, clusterBytes: fat.clusterBytes, bytes: volSectors * SECTOR, freeBytes: (fat.clusters - fat.usedClusters) * fat.clusterBytes },
     initramfs: { compression, members: cplan.members, unpackedBytes: cplan.size, bytes: initBytes },
     ...(modulePlan ? { modules: { release: modulePlan.release, files: modulePlan.files.length, bytes: modulePlan.bytes, names: modulePlan.files.map((f) => f.name), load: modulePlan.script.load, autoload: modulePlan.script.autoload.map((a) => a.name) } } : {}),
+    ...(dataOpt ? { data: { bytes: dataSectors * SECTOR, firstLba: gpt.dataFirstLba!, partitionGuid: dataGuid, volumes: dataVolumes, required: dataOpt.required !== false } } : {}),
     diskBytes,
     diskGuid,
     partitionGuid,

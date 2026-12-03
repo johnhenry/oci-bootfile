@@ -13,7 +13,7 @@ export interface TestImage {
   plain?: number[];
   architecture?: string;
   os?: string;
-  config?: { Entrypoint?: string[]; Cmd?: string[]; Env?: string[]; WorkingDir?: string; User?: string };
+  config?: { Entrypoint?: string[]; Cmd?: string[]; Env?: string[]; WorkingDir?: string; User?: string; Volumes?: Record<string, object> | null };
   name?: string;
 }
 
