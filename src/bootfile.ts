@@ -20,6 +20,8 @@ import { BootfileError, sizeWords } from "./errors.ts";
 import { chooseVolumeSectors, fatDir, fatFile, planFat } from "./fat.ts";
 import type { FatNode } from "./fat.ts";
 import { MIB, SECTOR, FIRST_LBA, buildGpt, guidFromHash } from "./gpt.ts";
+import { DEFAULT_NIC_MODULES, planModules } from "./modules.ts";
+import type { ModulePlan, ModuleSource } from "./modules.ts";
 import { HELPER_DIR, cmdlineWord, directCommand, joinCmdline, renderDhcpScript, renderInitScript, resolveProgram, runSpecOf } from "./init.ts";
 import type { ExitAction, NetworkMode } from "./init.ts";
 import { collectRootfs } from "./rootfs.ts";
@@ -64,6 +66,8 @@ export interface BootfileOptions {
   allowArchMismatch?: boolean;
   /** Seconds since 1970 for every time written (FAT, cpio files made here). Default 2024-01-01 00:00:00 UTC. */
   timestamp?: number;
+  /** Kernel modules for the initramfs (needs `modules` in the input and the init helper). */
+  modules?: ModuleOptions;
   /** Free space left in the partition after its contents. Default 8 MiB. */
   slackBytes?: number;
   /** The partition is never smaller than this. Default 16 MiB. */
@@ -75,12 +79,23 @@ export interface BootfileOptions {
   partitionGuid?: string;
 }
 
+export interface ModuleOptions {
+  /** Modules to load at start whatever the hardware, by name (`virtio_net`, `ext4`). A name the kernel does not have is refused. */
+  load?: string[];
+  /** Modules to load when the hardware they serve is present. A name the kernel does not have is refused. */
+  autoload?: string[];
+  /** Also use the library's default sets: the common network cards (when the network is on). Default true. */
+  defaults?: boolean;
+}
+
 export interface BootfileInput {
   image: BootfileImage;
   /** The Linux kernel, built with the EFI stub (an x86-64 bzImage, an arm64 Image). Bytes in; nothing is bundled or downloaded. */
   kernel: Uint8Array;
   /** The boot loader for `method: "loader"`: the systemd-boot EFI binary for the target. */
   loader?: Uint8Array;
+  /** The kernel's module directory (`/lib/modules/<release>`), for a kernel whose drivers are modules. See modules.ts for what it must hold. */
+  modules?: ModuleSource;
   /** The init helper: a static busybox for the target. Without it the image's program is the init process (see init.ts `directCommand`). */
   busybox?: Uint8Array;
   options?: BootfileOptions;
@@ -96,6 +111,8 @@ export interface BootfilePlan {
   files: { path: string; size: number }[];
   esp: { fat: "FAT16" | "FAT32"; clusterBytes: number; bytes: number; freeBytes: number };
   initramfs: { compression: Compression; members: number; unpackedBytes: number; bytes: number };
+  /** The kernel modules put in the initramfs, when a module directory was given. */
+  modules?: { release: string; files: number; bytes: number; names: string[]; load: string[]; autoload: string[] };
   diskBytes: number;
   diskGuid: string;
   partitionGuid: string;
@@ -213,6 +230,20 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
   tree.addIfAbsent({ path: "dev/console", kind: "char", mode: 0o600, uid: 0, gid: 0, mtime: timestamp, major: 5, minor: 1 }, timestamp);
   tree.addIfAbsent({ path: "dev/null", kind: "char", mode: 0o666, uid: 0, gid: 0, mtime: timestamp, major: 1, minor: 3 }, timestamp);
   const has = (abs: string): boolean => tree.lookup(abs)?.kind === "file";
+  let modulePlan: ModulePlan | undefined;
+  if (input.modules) {
+    if (!input.busybox) throw new BootfileError("modules_need_helper", "kernel modules were supplied but there is no init helper (busybox) to load them. Supply a static busybox, or leave the modules out and use a kernel with the drivers built in.");
+    const mo = o.modules ?? {};
+    const defaults = mo.defaults !== false;
+    modulePlan = await planModules(input.modules, {
+      load: mo.load,
+      autoload: mo.autoload,
+      optionalAutoload: defaults && (o.network ?? "dhcp") === "dhcp" ? DEFAULT_NIC_MODULES : [],
+    });
+    notes.push(...modulePlan.notes);
+  } else if (o.modules && ((o.modules.load?.length ?? 0) > 0 || (o.modules.autoload?.length ?? 0) > 0)) {
+    throw new BootfileError("modules_missing_source", "modules to load were named but no module directory was supplied (the `modules` input).");
+  }
   let rdinit: string;
   let direct: { words: string[] } | undefined;
   if (init === "helper") {
@@ -222,7 +253,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     tree.addIfAbsent(dirEntry(".bootfile"), timestamp);
     tree.addIfAbsent(fileEntry(".bootfile/busybox", input.busybox!, 0o755), timestamp);
     tree.addIfAbsent(
-      fileEntry(".bootfile/init", enc.encode(renderInitScript(spec, { hostname, network: o.network ?? "dhcp", onExit: o.onExit ?? "ask", askSeconds: o.askSeconds ?? 30 })), 0o755),
+      fileEntry(".bootfile/init", enc.encode(renderInitScript(spec, { hostname, network: o.network ?? "dhcp", onExit: o.onExit ?? "ask", askSeconds: o.askSeconds ?? 30, modules: modulePlan?.script })), 0o755),
       timestamp,
     );
     tree.addIfAbsent({ path: ".bootfile/sh", kind: "symlink", mode: 0o777, uid: 0, gid: 0, mtime: timestamp, target: "busybox" }, timestamp);
@@ -232,6 +263,20 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
       notes.push("The image has its own /init; it is left alone. The kernel command line names /.bootfile/init (rdinit=), which is what starts the image's command. With method \"stub\" the kernel's built-in command line must say rdinit=/.bootfile/init itself.");
     }
     rdinit = `${HELPER_DIR}/init`;
+    if (modulePlan) {
+      const dirOf = (p: string): string => {
+        const e = tree.lookup(p);
+        if (e === undefined) return p.slice(1);
+        if (e.kind !== "dir") throw new BootfileError("modules_no_dir", `the image's ${p} is not a directory (nor a link to one), so the kernel modules have nowhere to go.`);
+        return e.path;
+      };
+      const libDir = dirOf("/lib");
+      for (const e of modulePlan.entries(libDir, timestamp)) {
+        if (!tree.addIfAbsent(e, timestamp)) throw new BootfileError("modules_conflict", `the image already has "${e.path}"; the kernel modules would overwrite it. Remove /lib/modules/${modulePlan.release} from the image.`);
+      }
+      // the kernel runs /sbin/modprobe when it wants a module itself (a crypto algorithm, a file system): busybox's modprobe reads the index files written above
+      tree.addIfAbsent({ path: `${dirOf("/sbin")}/modprobe`, kind: "symlink", mode: 0o777, uid: 0, gid: 0, mtime: timestamp, target: `${HELPER_DIR}/busybox` }, timestamp);
+    }
   } else {
     const d = directCommand(spec, has);
     rdinit = d.rdinit;
@@ -273,7 +318,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     treeHash.update(enc.encode(`${e.path}\0${e.kind}\0${e.mode}\0${e.uid}\0${e.gid}\0${e.mtime}\0${size}\0${e.target ?? ""}\n`));
   }
   const seed = sha(
-    enc.encode(JSON.stringify({ v: 1, arch, method, init, cmdline, compression, image: input.image.id ?? "", config: input.image.config, timestamp, initBytes })),
+    enc.encode(JSON.stringify({ v: 1, arch, method, init, cmdline, compression, image: input.image.id ?? "", config: input.image.config, timestamp, initBytes, modules: modulePlan ? [modulePlan.release, ...modulePlan.files.map((f) => `${f.path}:${f.size}`)] : [] })),
     treeHash.digest(),
     sha(input.kernel),
     input.loader ? sha(input.loader) : new Uint8Array(0),
@@ -324,6 +369,7 @@ export async function createBootDisk(input: BootfileInput): Promise<BootDisk> {
     files: fat.files.map((f) => ({ path: f.path, size: f.size })),
     esp: { fat: fat.type, clusterBytes: fat.clusterBytes, bytes: volSectors * SECTOR, freeBytes: (fat.clusters - fat.usedClusters) * fat.clusterBytes },
     initramfs: { compression, members: cplan.members, unpackedBytes: cplan.size, bytes: initBytes },
+    ...(modulePlan ? { modules: { release: modulePlan.release, files: modulePlan.files.length, bytes: modulePlan.bytes, names: modulePlan.files.map((f) => f.name), load: modulePlan.script.load, autoload: modulePlan.script.autoload.map((a) => a.name) } } : {}),
     diskBytes,
     diskGuid,
     partitionGuid,

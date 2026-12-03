@@ -5,3 +5,4 @@ export { flattenLayers } from "./layers.ts";
 export type { FlatLayers, LayerSource } from "./layers.ts";
 export { readTar } from "./tar.ts";
 export type { TarEntry, TarKind } from "./tar.ts";
+export { readModuleDir } from "./modules.ts";

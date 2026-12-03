@@ -10,8 +10,8 @@ Status: the writers are unit tested, and a CI job boots the disks they make in Q
 # Node 22.18 or newer. Not on npm yet: clone the repository.
 git clone https://github.com/johnhenry/oci-bootfile && cd oci-bootfile
 skopeo copy docker://docker.io/library/alpine:3.23 oci:alpine-oci:3.23   # or: docker save alpine:3.23 -o alpine.tar
-# you supply: a kernel with the EFI stub, systemd-boot's EFI binary, a static busybox (see "What the boot job fetches")
-node src/node/cli.ts alpine-oci --kernel vmlinuz --loader systemd-bootx64.efi --busybox busybox \
+# you supply: a kernel with the EFI stub, systemd-boot's EFI binary, a static busybox, and for a kernel whose drivers are modules, its module directory (see "What the boot job fetches")
+node src/node/cli.ts alpine-oci --kernel vmlinuz --loader systemd-bootx64.efi --busybox busybox --modules /lib/modules/6.12.117+deb13-amd64 \
   --console ttyS0,115200 --command '["sh","-c","echo hello from $(uname -m)"]' -o disk.img
 dd if=disk.img of=/dev/rdiskN bs=4m          # your own flashing tool; double-check the device
 ```
@@ -22,9 +22,10 @@ From code (the core modules have no Node API and no DOM, so they run in a page t
 
 ```ts
 import { createBootDisk } from "./src/index.ts";
-import { readImage } from "./src/node/index.ts";        // Node only: reads a layout or an archive into a walk of files
+import { readImage, readModuleDir } from "./src/node/index.ts";   // Node only: reads a layout or an archive into a walk of files, and a module directory
 const img = await readImage("alpine-oci");
-const disk = await createBootDisk({ image: { architecture: img.architecture, config: img.config, files: img.files }, kernel, loader, busybox });
+const modules = await readModuleDir("/lib/modules/6.12.117+deb13-amd64");   // Node only; any object with `release`, `dep`, `alias`, `read(path)` does
+const disk = await createBootDisk({ image: { architecture: img.architecture, config: img.config, files: img.files }, kernel, loader, busybox, modules });
 disk.size;       // bytes, known before the first byte is written
 disk.plan;       // files on the partition, command line, sizes, notes
 disk.stream();   // ReadableStream<Uint8Array>; call again for another copy
@@ -51,6 +52,8 @@ ESP, method "loader" (the default)
 
 initramfs, besides the image's files
   /.bootfile/busybox  /.bootfile/sh  /.bootfile/init  /.bootfile/udhcpc.script   the helper (busybox supplied; the scripts are generated)
+  /lib/modules/<release>/...     only with a module directory: the drivers asked for and what they need, unpacked, with modules.dep and modules.alias for them
+  /sbin/modprobe -> busybox      likewise, so that the kernel's own requests for a module (a crypto algorithm, a file system) are answered
   /init -> .bootfile/init        only if the image has no /init of its own
   /dev/console /dev/null, /proc /sys /run /etc /tmp   only where the image has none
 ```
@@ -59,7 +62,7 @@ The output is deterministic: the same inputs give the same bytes (GUIDs and the 
 
 ## What runs at power on
 
-The kernel runs `/.bootfile/init`, a generated script run by the supplied busybox. It mounts `/proc`, `/sys`, `/dev` (devtmpfs) and a few more, sets the host name, brings up loopback, asks for an address with DHCP on the first network interface if there is one, enters the image's `WorkingDir`, and runs `Entrypoint` then `Cmd` with the image's `Env` (plus `PATH`, `HOME`, `TERM`, `HOSTNAME` where the image sets none). Every word is single-quoted, and the program is started as `env -i 'KEY=value' ... 'program' 'arg' ...`, so no value is ever read as shell syntax. When the command ends, the script prints its status, offers a shell for 30 seconds (`--on-exit ask`, the default; `shell` and `poweroff` are the others) and powers off.
+The kernel runs `/.bootfile/init`, a generated script run by the supplied busybox. It mounts `/proc`, `/sys`, `/dev` (devtmpfs) and a few more, sets the host name, brings up loopback, loads kernel modules (see below), asks for an address with DHCP on the first network interface if there is one (waiting up to five seconds for a card whose driver was just loaded), enters the image's `WorkingDir`, and runs `Entrypoint` then `Cmd` with the image's `Env` (plus `PATH`, `HOME`, `TERM`, `HOSTNAME` where the image sets none). Every word is single-quoted, and the program is started as `env -i 'KEY=value' ... 'program' 'arg' ...`, so no value is ever read as shell syntax. When the command ends, the script prints its status, offers a shell for 30 seconds (`--on-exit ask`, the default; `shell` and `poweroff` are the others) and powers off.
 
 A `User` other than root is resolved when the disk is made, from the image's own `/etc/passwd` and `/etc/group`. At power on the script adds one line for it to `/etc/passwd` and starts the command with busybox's `su -s /.bootfile/sh`, because Debian's `busybox-static` has no `chpst` or `setuidgid`. Supplementary groups are not applied.
 
@@ -67,10 +70,22 @@ With no busybox (`--busybox` omitted) the image's own program becomes the kernel
 
 The default console is `console=ttyS0,115200 console=tty0` on x86-64 (`ttyAMA0` on arm64). The last one is where the script's own output goes, so on a machine with a serial console and no screen pass `--console ttyS0,115200`.
 
+## Kernel modules
+
+A distribution kernel keeps most drivers as modules, and the machine's root is the initramfs, so without modules there is no network card (and no disk, for the data partition below). With a module directory (`--modules`, or `modules` in the input) the writer:
+
+1. reads `modules.dep` (required: Debian's `-unsigned` kernel packages ship the modules but not this index, so run `depmod -b <root> <release>` on the unpacked tree first; the CI job does) and, when present, `modules.alias` and `modules.builtin`;
+2. takes the modules you name (`--load-module`, loaded at once; `--autoload-module`, loaded when a device they serve is present) plus, unless `--no-default-modules`, a default set of network cards: `virtio_net e1000 e1000e igb igc ixgbe r8169`. A default the kernel does not have is only noted in `plan.notes`; a name you gave that it does not have is an error;
+3. works out the dependencies itself from the lists in `modules.dep` (a module's dependencies first; nothing relies on the order of a line), and unpacks every file to a plain `.ko`: `.ko.xz` with a decoder in this package (`src/xz.ts`, LZMA2, about 300 lines, no dependency, checked against `xz` on all 4226 modules of Debian's 6.12.117 amd64 package), `.ko.gz` with the platform's `DecompressionStream`, `.ko` as it is. `.ko.zst` is refused in words (no zstd decoder here). Debian's kernels use xz (`CONFIG_MODULE_COMPRESS_XZ=y`); busybox's own `insmod` is never asked to decompress anything;
+4. puts the files under `/lib/modules/<release>/` with a `modules.dep` and `modules.alias` that cover only those modules, and `/sbin/modprobe` as a link to busybox;
+5. generates the init's loader: for each name a list of `insmod` calls in dependency order, and for the autoloaded ones a `case` over the `modalias` file of every device under `/sys/bus/*/devices` with the patterns from `modules.alias`. A module's file is loaded once. The scan is repeated up to six times, because loading a bus driver (a USB host controller) makes more devices appear. Only busybox `insmod` is used, so nothing depends on busybox's `modprobe` reading the indexes (that path, used by the kernel's own requests, is not exercised by CI).
+
+Soft dependencies (`modules.softdep`), module parameters and firmware files are not read. Aliases with characters the generated shell `case` could not carry safely are left out and noted. Size: with the 15 modules of the generic amd64 kernel in the CI case the initramfs of the alpine image grows from about 8 MiB to 15 MiB unpacked (6 MiB gzip).
+
 ## Limits
 
 - The machine runs from RAM. It needs memory for the compressed image, the unpacked image and a few hundred MiB more (`plan.ramHintBytes`). Nothing persists; a power cut loses what the command wrote.
-- The kernel you supply must carry the machine's drivers. This version adds no kernel modules to the initramfs. Debian's generic and cloud kernels keep their network and storage drivers as modules (`CONFIG_E1000=m`, `CONFIG_VIRTIO_NET=m`, `CONFIG_VIRTIO_BLK=m`, `CONFIG_ATA_PIIX=m`, `CONFIG_SATA_AHCI=m`, `CONFIG_NVME_CORE=m`), so with those kernels the machine has no network. The init says so in words ("no network interface found ...") and carries on. The root is the initramfs in RAM, so no disk driver is needed after the loader.
+- The kernel you supply must carry the machine's drivers, built in or as modules from a module directory you also supply (see "Kernel modules"). Without one, Debian's kernels (`CONFIG_E1000=m`, `CONFIG_VIRTIO_NET=m`, ...) leave the machine with no network; the init says so in words ("no network interface found ...") and carries on. The default network card modules are only proved on QEMU's virtio-net and e1000; the others (e1000e, igb, igc, ixgbe, r8169) are loaded by the same mechanism but no machine in CI has them. Network cards that need firmware files (some r8169 and ixgbe revisions) get none: the firmware is not copied. The root is the initramfs in RAM, so no disk driver is needed after the loader.
 - Secure Boot must be off, unless you supply a signed chain; nothing here signs anything.
 - Flashing the file is your job (`dd`, balenaEtcher, ...). A web page cannot write a raw device.
 - UEFI only; no BIOS boot. One architecture per disk (x86-64 or arm64), set by the files supplied; the image's architecture must match.
@@ -96,7 +111,7 @@ The `boot-x86_64` and `boot-aarch64` jobs in `.github/workflows/ci.yml` download
 
 The corresponding source of each is the Debian source package of the same version (`linux`, `systemd`, `busybox`) on snapshot.debian.org. A disk made with the kernel and busybox contains them, so whoever distributes such a disk takes on the licences above.
 
-The test image is `alpine:3.23`, by digest `sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2` (the multi-architecture index), copied with `skopeo`. QEMU, OVMF, AAVMF and `skopeo` come from the runner's apt packages and are not pinned; the job records their versions in its summary.
+The test image is `alpine:3.23`, by digest `sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2` (the multi-architecture index), copied with `skopeo`. QEMU, OVMF, AAVMF, `skopeo` and `kmod` (for `depmod`) come from the runner's apt packages and are not pinned; the job records their versions in its summary.
 
 ## What the CI proves
 
@@ -108,9 +123,10 @@ The test image is `alpine:3.23`, by digest `sha256:469c9ea410b9215eaee7976ba6c06
 | (b) no helper, the image's program is the kernel's init | the program's output appears; `ls /proc` finds nothing (`proc-entries=0`) and `id -u` is 0; the kernel then panics with `Attempted to kill init`, as documented | passes (this is the documented limit, not a clean run) |
 | (c) arguments and environment values with awkward characters (image read from a `docker save` archive) | 6 arguments and one environment value (spaces, both kinds of quote, `$`, backticks, `;`, a newline, a backslash, an empty argument, a leading dash, non-ASCII) printed as hex by the guest equal the expected hex | passes |
 | (d) a non-root `User` and a `WorkingDir` | `uid=405 gid=100 pwd=/tmp/wd` | passes, through `su` (see above) |
-| (e) DHCP with QEMU user networking | the expectation is taken from the kernel config: with `=y` the job expects an address from the guest, with `=m` or unset it expects the init's "no network interface found" message. Both Debian kernels have `CONFIG_VIRTIO_NET=m`, and `CONFIG_E1000=m` (generic) or unset (cloud) | the message is seen; DHCP itself is not demonstrated, because it needs a module |
+| (e) kernel modules, DHCP and a fetch, with QEMU user networking (`-nic user,model=...`) | the module directory of each Debian kernel gets `modules.dep` from `depmod`; the disk is built with `--modules`; a tiny HTTP server on the runner serves a random token; the guest must print a lease line, `inet 10.0.2.15`, `nameserver 10.0.2.3` and the token it fetched with `wget` from `10.0.2.2:8000` (the host as the guest sees it). Four boots: generic kernel with `virtio-net-pci` and with `e1000`, cloud kernel with `virtio-net-pci`; and the cloud kernel with `e1000`, which has no such driver at all and must say "no network interface found" | passes: `[bootfile] loaded module virtio_net.ko` (or `e1000.ko`), `[bootfile] lease: address 10.0.2.15 on eth0, router 10.0.2.2, dns 10.0.2.3`, `BOOTFILE-NET-FETCH <token>` |
 | (f) method `stub` | with the Debian kernel, which has `# CONFIG_CMDLINE_BOOL is not set`, the firmware starts the kernel as `BOOTX64.EFI`; the kernel has no built-in command line and the firmware passes none, so there is no `initrd=` and no `console=`, and nothing appears on the serial console in 150 s | not supported with a stock distribution kernel. A kernel built with a built-in command line was not tried |
 | (g) arm64 | the same as (a) on `-machine virt -cpu cortex-a57` with AAVMF and Debian's arm64 kernel (a PE `Image`): `BOOTFILE-PROOF-ARM64 aarch64 3.23.8`, then power off | passes (the job is marked experimental; it runs in software emulation) |
+| (g2) arm64 with modules | as (e) with `-nic user,model=virtio-net-pci` on the arm64 machine | passes: lease `10.0.2.15 on eth0` and the fetched token |
 
 The job also checks the x86-64 disk from outside the library: `sgdisk -v` finds no problems in the GPT, `fsck.fat -n` finds none in the ESP, `mdir` lists it and `cpio -it` lists the initramfs. The unit tests check every byte written against independent readers in `test/helpers/readers.ts` that share no code with the writers, and on macOS also against `fsck_msdos`, `bsdtar` and `cpio`.
 
@@ -118,7 +134,7 @@ The job also checks the x86-64 disk from outside the library: `sgdisk -v` finds 
 
 - Real hardware. Only QEMU with OVMF and AAVMF was used. Another firmware may read the GPT or the FAT differently.
 - Any kernel but Debian's 6.12.117 generic, cloud and arm64 builds, and any boot loader but systemd-boot 257.13.
-- DHCP, and any driver that is a module (this version adds none).
+- Network cards other than QEMU's virtio-net and e1000 (the other default modules are untested), a card that needs firmware, a USB network adapter, Wi-Fi.
 - Secure Boot, 4Kn disks, a USB stick, an image with a supplementary group, a very large image, or an image whose program needs more than its own files and the busybox.
 - That an image runs correctly: only the image's command line is started, with the files the image has.
 
@@ -130,7 +146,7 @@ npm run typecheck
 npm test        # node --test with Node's built-in type stripping: no build step
 ```
 
-`src/` (platform neutral): `cpio.ts` (newc archive), `fat.ts`, `gpt.ts`, `crc32.ts`, `sha256.ts`, `segments.ts` (the disk as a stream), `arch.ts`, `init.ts` (the script and the direct command line), `rootfs.ts` (the walk), `bootfile.ts` (assembly). `src/node/`: `tar.ts`, `layers.ts` (flattening: whiteouts, opaque directories, hard links, later layers win), `oci.ts` (layout and archive reading), `cli.ts`.
+`src/` (platform neutral): `cpio.ts` (newc archive), `xz.ts` (xz/LZMA2 decoder), `modules.ts` (kernel module selection), `fat.ts`, `gpt.ts`, `crc32.ts`, `sha256.ts`, `segments.ts` (the disk as a stream), `arch.ts`, `init.ts` (the script and the direct command line), `rootfs.ts` (the walk), `bootfile.ts` (assembly). `src/node/`: `modules.ts` (a module directory on disk), `tar.ts`, `layers.ts` (flattening: whiteouts, opaque directories, hard links, later layers win), `oci.ts` (layout and archive reading), `cli.ts`.
 
 ## Licence
 

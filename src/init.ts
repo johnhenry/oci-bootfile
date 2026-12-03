@@ -164,12 +164,66 @@ export function renderLaunch(spec: RunSpec, vars: { bb: string; tty: string }): 
 export type ExitAction = "ask" | "shell" | "poweroff";
 export type NetworkMode = "dhcp" | "none";
 
+/** What the init script does about kernel modules (see modules.ts, which works it out from a kernel's module directory). */
+export interface ModuleScript {
+  /** Where the modules are in the initramfs: /lib/modules/<release>. */
+  dir: string;
+  /** Names to load at once, in this order (a name's dependencies come first, through `chains`). */
+  load: string[];
+  /** For each name: its `.ko` files relative to `dir`, dependencies first, the module last. */
+  chains: [string, string[]][];
+  /** Names to load when a device whose modalias matches one of the shell patterns is present. */
+  autoload: { name: string; patterns: string[] }[];
+}
+
 export interface ScriptOptions {
   hostname: string;
   network: NetworkMode;
   onExit: ExitAction;
   /** Seconds the "press s for a shell" question waits before the machine powers off. */
   askSeconds: number;
+  /** Kernel modules to load before the network is brought up. */
+  modules?: ModuleScript | undefined;
+}
+
+/**
+ * The part of the init script that loads kernel modules: a function that loads one `.ko` once, a table of each name's files in load order, and a scan of the devices the kernel found
+ * (`/sys/bus/*\/devices/*\/modalias`) that loads the modules whose hardware patterns match. Only `insmod` is used (busybox's, which takes a plain `.ko`), so nothing depends on
+ * busybox's `modprobe` reading the index files. The scan is repeated a few times, because loading a bus driver (a USB host controller) makes more devices appear.
+ */
+export function renderModuleLoader(m: ModuleScript): string[] {
+  const L: string[] = [
+    `MODDIR=${shQuote(m.dir)}`,
+    'loaded=" "',
+    "nloaded=0",
+    "loadmod() {",
+    '  case "$loaded" in *" $1 "*) return 0;; esac',
+    '  loaded="$loaded$1 "',
+    '  if $bb insmod "$MODDIR/$1" 2>/tmp/insmod.err; then nloaded=$((nloaded + 1)); say "loaded module ${1##*/}"; else say "could not load module ${1##*/}: $($bb cat /tmp/insmod.err)"; fi',
+    "}",
+    "modchain() {",
+    '  case "$1" in',
+  ];
+  for (const [name, files] of m.chains) L.push(`    ${name}) echo ${shQuote(files.join(" "))};;`);
+  L.push("  esac", "}", 'loadname() { for f in $(modchain "$1"); do loadmod "$f"; done; }', "autoload_pass() {", "  for f in /sys/bus/*/devices/*/modalias; do", '    [ -r "$f" ] || continue', '    read -r a < "$f" || continue');
+  for (const a of m.autoload) L.push(`    case "$a" in ${a.patterns.join("|")}) loadname ${a.name};; esac`);
+  L.push(
+    "  done",
+    "}",
+    "settle_modules() {",
+    "  i=0",
+    "  while [ $i -lt 6 ]; do",
+    "    before=$nloaded",
+    "    autoload_pass",
+    '    [ "$nloaded" = "$before" ] && break',
+    "    i=$((i + 1))",
+    "    $bb sleep 1",
+    "  done",
+    "}",
+  );
+  for (const n of m.load) L.push(`loadname ${n}`);
+  if (m.autoload.length > 0) L.push("settle_modules");
+  return L;
 }
 
 export const HELPER_DIR = "/.bootfile";
@@ -200,16 +254,26 @@ export function renderInitScript(spec: RunSpec, o: ScriptOptions): string {
     "tty=",
     '$bb cttyhack true >/dev/null 2>&1 && tty="$bb setsid $bb cttyhack"',
   );
+  if (o.modules) add(...renderModuleLoader(o.modules));
   if (o.network === "dhcp") {
     add(
-      "nic=",
-      "for p in /sys/class/net/*; do",
-      '  [ -e "$p" ] || continue',
-      '  n=${p##*/}',
-      '  [ "$n" = lo ] && continue',
-      '  nic=$n',
-      "  break",
-      "done",
+      "find_nic() {",
+      "  nic=",
+      "  for p in /sys/class/net/*; do",
+      '    [ -e "$p" ] || continue',
+      '    n=${p##*/}',
+      '    [ "$n" = lo ] && continue',
+      '    nic=$n',
+      "    break",
+      "  done",
+      "}",
+      "find_nic",
+    );
+    // with modules the card may appear a moment after its driver is loaded: look again for a few seconds
+    if (o.modules && o.modules.autoload.length > 0) {
+      add('w=0', 'while [ -z "$nic" ] && [ $w -lt 5 ]; do $bb sleep 1; settle_modules; find_nic; w=$((w + 1)); done');
+    }
+    add(
       'if [ -n "$nic" ]; then',
       '  $bb ip link set "$nic" up 2>/dev/null || $bb ifconfig "$nic" up',
       '  say "asking for an address on $nic"',
@@ -260,6 +324,7 @@ export function renderDhcpScript(): string {
     '  deconfig) $bb ifconfig "$interface" 0.0.0.0 ;;',
     "  bound|renew)",
     '    $bb ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" ${broadcast:+broadcast $broadcast}',
+    '    echo "[bootfile] lease: address $ip on $interface, router ${router:-none}, dns ${dns:-none}"',
     '    if [ -n "$router" ]; then',
     '      while $bb route del default gw 0.0.0.0 dev "$interface" 2>/dev/null; do :; done',
     '      for r in $router; do $bb route add default gw "$r" dev "$interface"; break; done',

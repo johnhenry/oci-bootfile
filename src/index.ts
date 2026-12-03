@@ -1,7 +1,7 @@
 // oci-bootfile: a bootable UEFI disk image from the files of an OCI image, a kernel and a boot loader. This entry point is platform neutral (no Node API, no DOM):
 // the same code runs in a page and under Node. Reading images from disk and the command line are in `./node/index.ts` and `./node/cli.ts`.
 export { createBootDisk, DEFAULT_MAX_DISK_BYTES, DEFAULT_TIMESTAMP } from "./bootfile.ts";
-export type { BootDisk, BootfileImage, BootfileInput, BootfileOptions, BootfilePlan, BootMethod, Compression } from "./bootfile.ts";
+export type { BootDisk, BootfileImage, BootfileInput, BootfileOptions, ModuleOptions, BootfilePlan, BootMethod, Compression } from "./bootfile.ts";
 export type { ImageConfig } from "./config.ts";
 export { BootfileError } from "./errors.ts";
 export { collectRootfs } from "./rootfs.ts";
@@ -12,3 +12,6 @@ export { buildGpt } from "./gpt.ts";
 export { planFat, chooseVolumeSectors, fatDir, fatFile } from "./fat.ts";
 export { ARCHES, archOfImage } from "./arch.ts";
 export type { BootArch } from "./arch.ts";
+export { planModules, parseModules, loadOrder, moduleName, DEFAULT_NIC_MODULES, DEFAULT_STORAGE_MODULES } from "./modules.ts";
+export type { ModulePlan, ModuleRequest, ModuleSource, ModuleTree } from "./modules.ts";
+export { xzDecode, isXz } from "./xz.ts";
