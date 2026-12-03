@@ -93,6 +93,17 @@ describe("depmod", () => {
     expect(loadOrder(r.tree, r.tree.byName.get("virtio_net")!)).toEqual(["kernel/net/core/failover.ko", "kernel/drivers/net/net_failover.ko", "kernel/drivers/net/virtio_net.ko"]);
   });
 
+  it("an alias with spaces in it (a few sound cards write one) is kept as written, round trips through the text, and is left out of the init script's patterns in words", async () => {
+    const r = await depmod(files({ "kernel/sound/card.ko": mod(["depends=", "alias=platform: mt8365_mt6357", "alias=card-one"]) }));
+    expect(r.tree.aliases).toEqual([["platform: mt8365_mt6357", "card"], ["card-one", "card"]]);
+    expect(r.alias).toContain("alias platform: mt8365_mt6357 card\n");
+    expect(parseModules({ dep: r.dep, alias: r.alias }).aliases).toEqual(r.tree.aliases);
+    const src: ModuleSource = { release: "6.1", files: ["kernel/sound/card.ko"], read: async () => mod(["depends=", "alias=platform: mt8365_mt6357", "alias=card-one"]) };
+    const p = await planModules(src, { autoload: ["card"] });
+    expect(p.script.autoload).toEqual([{ name: "card", patterns: ["card-one"] }]);
+    expect(p.notes.join("\n")).toContain("module card: 1 alias patterns have characters this version does not carry");
+  });
+
   it("the order the files come in changes nothing; an async source is read one file at a time", async () => {
     const forward = await depmod(files(TREE));
     const backward = await depmod(files(TREE).reverse());

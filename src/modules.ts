@@ -89,7 +89,8 @@ export function parseModules(src: { dep: string; alias?: string | undefined; bui
   for (const l of (src.builtin ?? "").split("\n")) if (l.trim() !== "") builtin.add(moduleName(l.trim()));
   const aliases: [string, string][] = [];
   for (const l of (src.alias ?? "").split("\n")) {
-    const m = /^alias\s+(\S+)\s+(\S+)\s*$/.exec(l);
+    // the module is the last word; what comes before it is the alias, which a few modules write with spaces in it ("platform: mt8365_mt6357"), as depmod copies it
+    const m = /^alias\s+(\S.*?)\s+(\S+)\s*$/.exec(l);
     if (m) aliases.push([m[1]!, normalizeName(m[2]!)]);
   }
   return { deps, byName, builtin, aliases };
