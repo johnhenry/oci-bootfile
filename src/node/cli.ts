@@ -10,6 +10,7 @@ import type { BootfileOptions } from "../bootfile.ts";
 import type { BootArch } from "../arch.ts";
 import { ARCHES } from "../arch.ts";
 import { BootfileError } from "../errors.ts";
+import { readModuleDir } from "./modules.ts";
 import { readImage } from "./oci.ts";
 
 const HELP = `oci-bootfile: write a bootable UEFI disk image from an OCI image, a kernel and a boot loader.
@@ -20,6 +21,10 @@ usage: oci-bootfile <image> --kernel <file> -o <disk.img> [options]
   --kernel <file>      Linux kernel built with the EFI stub (required)
   --loader <file>      systemd-boot EFI binary for the target (required for --method loader, the default)
   --busybox <file>     static busybox for the target; without it the image's program is the init process
+  --modules <dir>      the kernel's module directory (/lib/modules/<release>, with modules.dep): its drivers go into the initramfs
+  --load-module <name>      load this module at start (repeatable; needs --modules)
+  --autoload-module <name>  load this module when its hardware is present (repeatable; needs --modules)
+  --no-default-modules      do not add the default network card modules
   --arch <arch>        x86_64 or aarch64 (default: the image's architecture)
   -o, --output <file>  where to write the disk image (required)
 
@@ -45,6 +50,7 @@ async function main(): Promise<void> {
       kernel: { type: "string" }, loader: { type: "string" }, busybox: { type: "string" }, arch: { type: "string" }, output: { type: "string", short: "o" },
       method: { type: "string" }, console: { type: "string", multiple: true }, command: { type: "string" }, env: { type: "string", multiple: true }, user: { type: "string" },
       workdir: { type: "string" }, hostname: { type: "string" }, network: { type: "string" }, "on-exit": { type: "string" }, "extra-cmdline": { type: "string" },
+      modules: { type: "string" }, "load-module": { type: "string", multiple: true }, "autoload-module": { type: "string", multiple: true }, "no-default-modules": { type: "boolean" },
       compression: { type: "string" }, plan: { type: "boolean" }, help: { type: "boolean", short: "h" },
     },
   });
@@ -83,6 +89,9 @@ async function main(): Promise<void> {
   const kernel = (await read(values.kernel))!;
   const loader = await read(values.loader);
   const busybox = await read(values.busybox);
+  if (!values.modules && (values["load-module"]?.length || values["autoload-module"]?.length)) fail("--load-module and --autoload-module need --modules <dir>.");
+  const modules = values.modules ? await readModuleDir(values.modules) : undefined;
+  if (modules) options.modules = { ...(values["load-module"]?.length ? { load: values["load-module"] } : {}), ...(values["autoload-module"]?.length ? { autoload: values["autoload-module"] } : {}), defaults: !values["no-default-modules"] };
 
   const image = await readImage(positionals[0]!, arch ? { architecture: ARCHES[arch].oci } : {});
   try {
@@ -95,6 +104,7 @@ async function main(): Promise<void> {
       kernel,
       ...(loader ? { loader } : {}),
       ...(busybox ? { busybox } : {}),
+      ...(modules ? { modules } : {}),
       options,
     });
     if (values.plan) process.stderr.write(JSON.stringify(disk.plan, null, 2) + "\n");

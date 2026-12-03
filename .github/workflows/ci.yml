@@ -45,7 +45,7 @@ jobs:
       - name: install QEMU, OVMF and checking tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf skopeo gdisk mtools dosfstools jq file
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf skopeo gdisk mtools dosfstools jq file kmod
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
           ls -l /dev/kvm || echo "no /dev/kvm: QEMU will use software emulation"
           dpkg-query -W qemu-system-x86 ovmf skopeo | tee -a "$GITHUB_STEP_SUMMARY"
@@ -77,6 +77,21 @@ jobs:
           grep -E '^(CONFIG_EFI_STUB|CONFIG_BLK_DEV_INITRD|CONFIG_RD_GZIP|CONFIG_DEVTMPFS|CONFIG_SERIAL_8250_CONSOLE|CONFIG_CMDLINE_BOOL|CONFIG_CMDLINE|CONFIG_CMDLINE_OVERRIDE|CONFIG_VIRTIO_NET|CONFIG_E1000|CONFIG_E1000E|CONFIG_VIRTIO_PCI|CONFIG_VIRTIO_BLK|CONFIG_ATA_PIIX|CONFIG_ATA_GENERIC|CONFIG_SATA_AHCI|CONFIG_NVME_CORE|CONFIG_USB_STORAGE|CONFIG_FB_EFI|CONFIG_NET_FAILOVER)[= ]' "$KCONFIG" | tee logs/kernel-config.txt
           grep -E 'CONFIG_CMDLINE' "$KCONFIG" | tee -a logs/kernel-config.txt || true
           { echo '### kernel configuration (Debian linux-image, amd64)'; echo '```'; cat logs/kernel-config.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: the kernels' module directories (Debian's unsigned packages ship no modules.dep, so depmod writes it)
+        run: |
+          for pkg in "linux-image-*+deb13-amd64-unsigned" "linux-image-*-cloud-amd64-unsigned"; do
+            src=$(ls -d .cache/debian/$pkg)
+            rel=$(ls "$src/usr/lib/modules")
+            dest=.cache/kroot/$rel
+            mkdir -p "$dest/lib"
+            cp -a "$src/usr/lib/modules" "$dest/lib/modules"
+            depmod -b "$dest" "$rel"
+            ls "$dest/lib/modules/$rel" | head -20
+            echo "$rel $(grep -c . "$dest/lib/modules/$rel/modules.dep") lines in modules.dep, $(grep -c . "$dest/lib/modules/$rel/modules.alias") in modules.alias" | tee -a logs/modules.txt
+            case $pkg in *cloud*) echo "CLOUD_MODULES=$PWD/$dest/lib/modules/$rel" >> "$GITHUB_ENV";; *) echo "MODULES=$PWD/$dest/lib/modules/$rel" >> "$GITHUB_ENV";; esac
+          done
+          grep -E 'MODULE_COMPRESS|MODULE_DECOMPRESS' "$KCONFIG" | tee -a logs/modules.txt
 
       - name: the image (alpine, by digest) as an OCI layout and as a saved archive
         run: |
@@ -159,30 +174,37 @@ jobs:
           ci/expect.sh logs/d.log 'BOOTFILE-USER uid=405 gid=100 pwd=/tmp/wd' 'powering off'
           test "$rc" = 0
 
-      - name: "case (e): DHCP with QEMU user networking, decided by what each kernel's config says (generic and cloud flavours)"
+      - name: "case (e): kernel modules in the initramfs, DHCP from QEMU's user network, and a fetch from the host (generic and cloud kernels; virtio-net and e1000)"
         if: ${{ !cancelled() }}
         run: |
           status=0
+          mkdir -p work/www
+          TOKEN=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "$TOKEN" > work/www/probe.txt
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory work/www > logs/httpd.log 2>&1 &
+          echo $! > work/httpd.pid
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8000/probe.txt && break; sleep 1; done
           for flavour in generic cloud; do
-            if [ $flavour = generic ]; then K=$KERNEL; C=$KCONFIG; else K=$CLOUD_KERNEL; C=$CLOUD_KCONFIG; fi
-            node src/node/cli.ts work/alpine-oci --kernel "$K" --loader "$LOADER" --busybox "$BUSYBOX" --arch x86_64 \
-              --console ttyS0,115200 --on-exit poweroff \
-              --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-END"]' \
+            if [ $flavour = generic ]; then K=$KERNEL; M=$MODULES; else K=$CLOUD_KERNEL; M=$CLOUD_MODULES; fi
+            node src/node/cli.ts work/alpine-oci --kernel "$K" --loader "$LOADER" --busybox "$BUSYBOX" --modules "$M" --arch x86_64 \
+              --console ttyS0,115200 --on-exit poweroff --plan \
+              --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; ip route; cat /etc/resolv.conf; echo BOOTFILE-NET-FETCH $(wget -q -T 15 -O - http://10.0.2.2:8000/probe.txt); echo BOOTFILE-NET-END"]' \
               -o work/e-$flavour.img 2> logs/e-$flavour-build.txt
-            for model in e1000 virtio-net-pci; do
-              case $model in e1000) sym=CONFIG_E1000;; virtio-net-pci) sym=CONFIG_VIRTIO_NET;; esac
-              setting=$(grep -E "^$sym=" "$C" || echo "$sym is not set")
-              echo "== kernel $flavour, NIC model $model: the kernel config says: $setting"
-              echo "- kernel $flavour, NIC $model: \`$setting\`" >> "$GITHUB_STEP_SUMMARY"
+            grep -E '"(release|files|bytes|names|autoload)"' logs/e-$flavour-build.txt | head -5; grep -E 'initramfs' -A4 logs/e-$flavour-build.txt | head -8
+            for model in virtio-net-pci e1000; do
+              echo "== kernel $flavour, NIC model $model"
               rc=0; ci/qemu-boot.sh x86_64 work/e-$flavour.img "logs/e-$flavour-$model.log" 300 -nic "user,model=$model" || rc=$?
-              if [ "$setting" = "$sym=y" ]; then
-                ci/expect.sh "logs/e-$flavour-$model.log" 'asking for an address on' 'inet 10\.0\.2\.15' 'nameserver 10\.0\.2\.3' || status=1
+              if [ $flavour = cloud ] && [ $model = e1000 ]; then
+                # the cloud kernel has no e1000 driver at all: the machine has no card, and says so
+                ci/expect.sh "logs/e-$flavour-$model.log" 'no network interface found' '!lease: address' || status=1
               else
-                ci/expect.sh "logs/e-$flavour-$model.log" 'no network interface found \(the kernel needs the driver' '!inet 10\.0\.2\.15' || status=1
+                case $model in e1000) mod=e1000;; *) mod=virtio_net;; esac
+                ci/expect.sh "logs/e-$flavour-$model.log" "loaded module $mod\.ko" 'lease: address 10\.0\.2\.15 on ' 'inet 10\.0\.2\.15' 'nameserver 10\.0\.2\.3' "BOOTFILE-NET-FETCH $TOKEN" || status=1
               fi
               test "$rc" = 0 || status=1
             done
           done
+          kill "$(cat work/httpd.pid)" || true
           exit $status
 
       - name: "case (f): method stub, the kernel itself as the boot file"
@@ -229,7 +251,7 @@ jobs:
       - name: install QEMU, AAVMF and checking tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu skopeo gdisk mtools dosfstools jq file
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu skopeo gdisk mtools dosfstools jq file kmod
           dpkg-query -W qemu-system-arm qemu-efi-aarch64 | tee -a "$GITHUB_STEP_SUMMARY"
           ls -l /usr/share/AAVMF
 
@@ -251,6 +273,17 @@ jobs:
           file "$K" .cache/debian/systemd-boot-efi/usr/lib/systemd/boot/efi/systemd-bootaa64.efi .cache/debian/busybox-static/usr/bin/busybox | tee logs/files.txt
           grep -E '^(CONFIG_EFI_STUB|CONFIG_EFI_ZBOOT|CONFIG_BLK_DEV_INITRD|CONFIG_RD_GZIP|CONFIG_DEVTMPFS|CONFIG_SERIAL_AMBA_PL011_CONSOLE|CONFIG_VIRTIO_PCI|CONFIG_VIRTIO_NET|CONFIG_VIRTIO_BLK)[= ]' "$(ls .cache/debian/linux-image-*-arm64-unsigned/boot/config-*)" | tee logs/kernel-config.txt
 
+      - name: the arm64 kernel's module directory (depmod writes modules.dep)
+        run: |
+          src=$(ls -d .cache/debian/linux-image-*-arm64-unsigned)
+          rel=$(ls "$src/usr/lib/modules")
+          mkdir -p .cache/kroot/lib
+          cp -a "$src/usr/lib/modules" .cache/kroot/lib/modules
+          depmod -b .cache/kroot "$rel"
+          echo "MODULES=$PWD/.cache/kroot/lib/modules/$rel" >> "$GITHUB_ENV"
+          echo "$rel: $(grep -c . .cache/kroot/lib/modules/$rel/modules.dep) lines in modules.dep" | tee -a logs/modules.txt
+          grep -E 'CONFIG_MODULE_COMPRESS|CONFIG_VIRTIO_NET|CONFIG_VIRTIO_PCI' "$(ls .cache/debian/linux-image-*-arm64-unsigned/boot/config-*)" | tee -a logs/modules.txt
+
       - name: the image (alpine, by digest, arm64) as an OCI layout
         run: skopeo copy --override-os linux --override-arch arm64 "docker://$ALPINE_REF" oci:work/alpine-oci:3.23
 
@@ -267,6 +300,24 @@ jobs:
         run: |
           rc=0; ci/qemu-boot.sh aarch64 work/g.img logs/g.log 1500 -nic none || rc=$?
           ci/expect.sh logs/g.log 'BOOTFILE-PROOF-ARM64 aarch64 [0-9]+\.[0-9]+' 'powering off'
+          test "$rc" = 0
+
+      - name: "case (g2): arm64 with kernel modules, DHCP from QEMU's user network (virtio-net) and a fetch from the host"
+        run: |
+          mkdir -p work/www
+          TOKEN=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "$TOKEN" > work/www/probe.txt
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory work/www > logs/httpd.log 2>&1 &
+          echo $! > work/httpd.pid
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8000/probe.txt && break; sleep 1; done
+          node src/node/cli.ts work/alpine-oci --kernel "$KERNEL" --loader "$LOADER" --busybox "$BUSYBOX" --modules "$MODULES" --arch aarch64 \
+            --console ttyAMA0,115200 --on-exit poweroff --plan \
+            --command '["sh","-c","echo BOOTFILE-NET-BEGIN; ip -4 addr show; echo BOOTFILE-NET-FETCH $(wget -q -T 15 -O - http://10.0.2.2:8000/probe.txt); echo BOOTFILE-NET-END"]' \
+            -o work/g2.img 2> logs/g2-build.txt
+          cat logs/g2-build.txt | grep -E 'release|"names"|autoload' -A3 | head -20
+          rc=0; ci/qemu-boot.sh aarch64 work/g2.img logs/g2.log 1500 -nic user,model=virtio-net-pci || rc=$?
+          kill "$(cat work/httpd.pid)" || true
+          ci/expect.sh logs/g2.log 'loaded module virtio_net\.ko' 'lease: address 10\.0\.2\.15 on ' 'inet 10\.0\.2\.15' "BOOTFILE-NET-FETCH $TOKEN"
           test "$rc" = 0
 
       - name: upload the serial logs

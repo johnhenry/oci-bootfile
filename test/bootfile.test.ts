@@ -199,7 +199,7 @@ describe("the whole disk: x86-64, boot loader, init helper", () => {
   });
 });
 
-const PINNED_DISK = "6268ee8f54f2a350470d4a31c4ca2af68bf70c8d2576c10aa9de1572a145f88d";
+const PINNED_DISK = "9c603b98c6c6d29a8c10d1df97948550246d92b5256add3b6820a640bc2faea3";
 
 describe("other targets and methods", () => {
   it("arm64: BOOTAA64.EFI, arm64 consoles, the same layout", async () => {
