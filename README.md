@@ -107,7 +107,7 @@ What the init does (`/.bootfile/init`, tested with a real shell in `test/data.te
 
 **What is not kept, and re-flashing.** The system (kernel, boot loader, the image's files) is replaced every time the whole disk file is written: **flashing a new file to the stick erases the data partition too**, because it is part of the file (zeros). Keeping the data across an update of the system needs a mode that writes only the system partition and leaves the data partition alone; it is not in this version (it needs the system partition to keep a fixed size and place, and the GPT to be rewritten with the same data entry). Do not rely on writing only the first part of a new file over an old stick: nothing here makes or tests that.
 
-Other limits: only one data partition; no encryption, quotas or resizing (a bigger stick does not grow it); volumes are seeded from the image only once; ownership is by numeric id (the same as in the image); the volume mount happens before the command and is not visible to a command that runs from the image's own `/.bootfile`.
+Other limits: only one data partition; no encryption, quotas or resizing (a bigger stick does not grow it); volumes are seeded from the image only once; ownership is by numeric id (the same as in the image).
 
 ## Limits
 
