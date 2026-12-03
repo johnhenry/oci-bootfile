@@ -196,10 +196,10 @@ esac
 
   /** Run the data block (volumes under the scratch root) and report the shell's output and the variables it ended with. */
   function run(m: ReturnType<typeof machine>, volumes: string[], extra: { required?: boolean; wait?: number } = {}): { out: string; status: number | null; ok: string; required: string } {
-    const body = renderDataMount({ volumes, required: extra.required ?? true, waitSeconds: extra.wait ?? 1 }, m.root).join("\n").replaceAll("/tmp/", `${m.root}/tmp/`);
+    const body = renderDataMount({ volumes, required: extra.required ?? true, waitSeconds: extra.wait ?? 1 }, m.root).join("\n").replaceAll("/tmp/mkfs.out", `${m.root}/tmp/mkfs.out`).replaceAll("/tmp/mount.err", `${m.root}/tmp/mount.err`);
     const file = join(m.dir, "block.sh");
     writeFileSync(file, `bb=${m.dir}/bb\nsay() { echo "[bootfile] $*"; }\n${body}\necho "ok=$data_ok required=$data_required"\n`);
-    const r = spawnSync("/bin/sh", [file], { encoding: "utf8" });
+    const r = spawnSync(process.env.TEST_SH ?? "/bin/sh", [file], { encoding: "utf8" });
     const last = r.stdout.trim().split("\n").pop()!;
     return { out: r.stdout + r.stderr, status: r.status, ok: /ok=(\d)/.exec(last)?.[1] ?? "?", required: /required=(\d)/.exec(last)?.[1] ?? "?" };
   }
