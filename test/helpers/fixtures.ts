@@ -1,19 +1,39 @@
 // Small stand-ins for what a caller supplies, for the tests: a PE file that passes the header check (it is not a kernel and nothing runs it), a static ELF, and images made from layers
 // through the library's own layer reader.
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { after } from "node:test";
 import { gzipSync } from "node:zlib";
 import type { FileEntry } from "../../src/rootfs.ts";
 import { flattenLayers } from "../../src/node/layers.ts";
 import { buildTar } from "./tar.ts";
 import type { BuildEntry } from "./tar.ts";
 
-/** A new empty temporary directory. */
+const made = new Set<string>();
+
+/**
+ * A new empty temporary directory. Every directory made here is removed when the test file that asked for it has finished, whether its tests passed, failed or forgot to clean up
+ * (the `after` hook below), so a suite leaves nothing behind. A test may still remove its own directory earlier.
+ */
 export function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  made.add(dir);
+  return dir;
 }
+
+/** Remove every directory `tempDir` made that is still there; returns how many it had to remove. */
+export function removeTempDirs(): number {
+  let n = 0;
+  for (const dir of made) {
+    if (existsSync(dir)) { rmSync(dir, { recursive: true, force: true }); n++; }
+  }
+  made.clear();
+  return n;
+}
+
+after(() => { removeTempDirs(); });
 
 /** A byte pattern that is not zero and not repeating, so a misplaced block shows up. */
 export function pattern(n: number, seed = 1): Uint8Array {

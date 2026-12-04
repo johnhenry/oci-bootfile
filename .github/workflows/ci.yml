@@ -28,7 +28,17 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
-      - run: npm test
+      - name: unit tests, in a temporary directory of their own that must be empty afterwards
+        run: |
+          scratch=$(mktemp -d)
+          TMPDIR="$scratch" npm test
+          if [ -n "$(ls -A "$scratch")" ]; then
+            echo "the suite left these behind in the temporary directory:"
+            ls -lA "$scratch"
+            exit 1
+          fi
+          echo "the temporary directory the suite ran in is empty after it" | tee -a "$GITHUB_STEP_SUMMARY"
+          rmdir "$scratch"
 
   depmod-compare:
     name: TypeScript depmod against depmod -b (Debian amd64, cloud amd64 and arm64 kernels)
