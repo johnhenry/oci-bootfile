@@ -117,6 +117,53 @@ What the init does (`/.bootfile/init`, tested with a real shell in `test/data.te
 
 Other limits: only one data partition; no encryption, quotas or resizing (a bigger stick does not grow it); volumes are seeded from the image only once; ownership is by numeric id (the same as in the image).
 
+## The kernel bundle
+
+Making a disk takes a kernel, a boot loader, a static busybox and, for a distribution kernel, a module directory. A **bundle** is one archive per architecture that holds all four, prepared once by `.github/workflows/publish-bundle.yml` and described by a manifest that lists every file with its checksum, so a program that wants them can take one checked archive instead of fetching four things from a distribution. The format is public and this repository has its reader (`src/bundle.ts`); `oci-bootfile --bundle bundle.tar` uses it.
+
+**The archive** is an uncompressed `ustar` tar with `manifest.json` first, then the files sorted by path, owner 0, mode 0644, one fixed time (the snapshot's), so the same inputs give the same bytes:
+
+```
+manifest.json
+<arch>/vmlinuz                                   the kernel with the EFI stub (an x86-64 bzImage, an arm64 Image)
+<arch>/systemd-boot.efi                          systemd-boot (BOOTX64.EFI / BOOTAA64.EFI on the disk)
+<arch>/busybox                                   a static busybox with mke2fs, insmod and udhcpc
+<arch>/modules/<release>/kernel/**/*.ko          the module tree reduced to the network card set, the storage set and ext2/ext4 (below), as plain .ko
+<arch>/modules/<release>/modules.dep             written by this repository's TypeScript depmod for the reduced tree
+<arch>/modules/<release>/modules.alias           likewise
+<arch>/modules/<release>/modules.builtin         the kernel package's own
+licences/<package>.copyright                     each package's copyright file
+licences/SOURCES.txt                             which Debian source package, version and snapshot directory each file's source is in
+```
+
+`<arch>` is `x86_64` or `aarch64`. A published archive serves one architecture; the reader accepts one that serves both.
+
+**The manifest** is JSON with the schema `oci-bootfile.bundle/1`; a reader refuses any other name ("a newer bundle needs a newer reader"):
+
+| field | meaning |
+| --- | --- |
+| `schema` | `"oci-bootfile.bundle/1"` |
+| `version` | the bundle's own version (`2026.12.1`) |
+| `createdAt` | ISO 8601 UTC; the time of the package snapshot, not of the run, so a rebuild is byte for byte the same |
+| `publisher` | `repository`, `revision` (the commit) and `run` (the workflow run's URL) that made it |
+| `packages[]` | the Debian packages the files came from: `name`, `version`, `arch`, `source` and `sourceVersion` (the source package, for the licence obligations), `licence` (SPDX), `origin` (the snapshot URL) and `sha256` of the `.deb` |
+| `arches.<arch>` | `kernel`, `loader`, `busybox` (paths), and `modules`: `release`, `dir`, and `dep`, `alias`, `builtin` (paths, each optional) |
+| `files[]` | every file of the archive but `manifest.json`: `path`, `size`, `sha256` (lower case hex), `role` (`kernel`, `loader`, `busybox`, `module`, `modules.dep`, `modules.alias`, `modules.builtin`, `licence`), `arch`, and the `package` it came from (a file with neither a package nor a `licence` is refused) |
+
+**What the reader (`readBundle`) checks, in this order:** the archive's own sha256 against a pin, when one is given (the OCI layer digest); that the archive is a plain tar of regular files (no link, no device, no `..`, no repeated name, nothing cut short); that `manifest.json` is there and valid; that **every listed file is there with the listed size and sha256**; and that **no file is there that the manifest does not list**. Each refusal has a code (`bundle_digest`, `bundle_archive`, `bundle_manifest`, `bundle_missing_file`, `bundle_size`, `bundle_checksum`, `bundle_unlisted_file`) and a sentence. `test/bundle.test.ts` exercises each.
+
+**What is in the module tree.** The modules named by `DEFAULT_NIC_MODULES` (`virtio_net e1000 e1000e igb igc ixgbe r8169`) and `DEFAULT_STORAGE_MODULES` (`virtio_blk virtio_scsi nvme ahci ata_piix ata_generic sd_mod xhci_pci ehci_pci usb_storage uas`) in `src/modules.ts` (the one place the lists are written) and `crc32c_generic ext2 ext4`, with everything they depend on, decompressed to plain `.ko` (so a consumer needs no xz decoder). A name the kernel builds in, or does not have, is left out and listed in the job's summary.
+
+**Where the bytes come from.** `bundle/pins.json`: a Debian snapshot (`snapshot.debian.org`, 20261125T000000Z), and per architecture the kernel image, `systemd-boot-efi` and `busybox-static` with exact versions and the sha256 of each `.deb`. They are the same files and checksums the boot jobs of `ci.yml` use (`ci/packages.tsv`; `test/pins.test.ts` fails if the two differ). A different kernel is a change to `pins.json`, a new bundle and a new boot run.
+
+**The pipeline** (`publish-bundle.yml`; the scripts are `scripts/fetch-pins.sh`, `stage-bundle.ts`, `compare-depmod.ts`, `make-bundle.mjs`, `check-bundle.ts`), per architecture, on GitHub's hosted runners: fetch the pinned `.deb`s and check each sha256; take the kernel (it must be a PE/EFI-stub file for the architecture: not gzip, not an ELF `vmlinux`), the loader (a PE file for the architecture) and busybox (a static ELF for the architecture that names `mke2fs`, `insmod` and `udhcpc`; on x86-64 it is also run with `--list`); reduce the module tree; write `modules.dep` and `modules.alias` with the TypeScript depmod and compare them with `depmod -b` run on the same reduced tree (the same modules, the same dependency sets, the same alias lines); copy the licences; make the archive twice and compare the bytes; read it with `scripts/check-bundle.ts` (this repository's reader); then, in a second job, make a disk from the archive with `oci-bootfile --bundle` and an `alpine` image and boot it in QEMU (OVMF on x86-64, AAVMF on arm64): the network card gets a DHCP lease and the guest fetches a random token from a web server on the runner; the data partition is made on first boot and holds a file across a restart of the same disk file. On x86-64 the same disk is also started with an `e1000` card and through NVMe.
+
+**Publishing.** A run by hand on `main` with `publish` true, or a tag `bundle-v<version>`, after the boot jobs pass: `oras` (version and checksum pinned in the workflow) pushes each archive as an OCI artifact to `ghcr.io/johnhenry/oci-bootfile-bundle:<version>-<arch>` (artifact type `application/vnd.johnhenry.bootfile-bundle.v1`, one layer of type `application/vnd.johnhenry.bootfile-bundle.v1.tar` that is the archive itself), the job reads the registry's manifest back and compares the layer's digest and size with the file's, and a release `bundle-v<version>` carries both archives and `SHA256SUMS`. The job's summary prints each archive's digest and size. A version is published once. **The bundle is not signed**: its integrity is the manifest's checksums and, for a consumer that pins it, the digest of the archive.
+
+**What the bundle workflow has shown** (the pull request's run 47264815315; each line is a step that fails the job if it does not hold): the x86-64 archive is 27,681,792 bytes with 51 files (41 modules) and the arm64 one 49,118,720 bytes with 53 files (43 modules); each was built twice with identical bytes; the TypeScript depmod's `modules.dep` and `modules.alias` for the reduced tree matched `depmod -b` (41 of 41 and 43 of 43 modules with the same dependency sets, 1255 of 1255 alias lines each, no difference); each archive was read by `scripts/check-bundle.ts`; and a disk made from each with `--bundle` booted in QEMU, twice, with `virtio_net` and `virtio_blk` loaded from the bundle's modules, a DHCP lease (`10.0.2.15`), a token fetched from the runner, the data partition made on the first boot and the token read back on the second; on x86-64 also with an `e1000` card and through NVMe. The unit tests (`test/bundle.test.ts`, `test/make-bundle.test.ts`, `test/cli-bundle.test.ts`, `test/pins.test.ts`) cover the reader's refusals, the archive writer and the flag.
+
+**Not shown.** Real hardware; any kernel but Debian's 6.12.117; that the bundle's other drivers (e1000e, igb, igc, ixgbe, r8169, the USB and SCSI ones) work on a machine that has them; a signature (there is none); that a consumer other than this repository's reader accepts the archive.
+
 ## Limits
 
 - The machine runs from RAM. It needs memory for the compressed image, the unpacked image and a few hundred MiB more (`plan.ramHintBytes`). Nothing persists unless a data partition is asked for (see above); a power cut loses what the command wrote to RAM.
@@ -187,6 +234,8 @@ npm install     # typescript and @types/node, for the typecheck only
 npm run typecheck
 npm test        # node --test with Node's built-in type stripping: no build step
 ```
+
+Tests that need a temporary directory make it with `tempDir()` (`test/helpers/fixtures.ts`), which records it and removes it when the test file ends, passed or failed (an earlier version relied on each test removing its own, and left about 335 MB behind per run). `test/tempdir.test.ts` runs a test file that forgets its directory, and one that fails after making it, under a `TMPDIR` of their own and checks that nothing is left; the `check` job of `ci.yml` runs the whole suite under a fresh `TMPDIR` and fails if it is not empty afterwards.
 
 `src/` (platform neutral): `cpio.ts` (newc archive), `xz.ts` (xz/LZMA2 decoder), `modules.ts` (kernel module selection), `fat.ts`, `gpt.ts`, `crc32.ts`, `sha256.ts`, `segments.ts` (the disk as a stream), `arch.ts`, `init.ts` (the script and the direct command line), `rootfs.ts` (the walk), `bootfile.ts` (assembly). `src/node/`: `modules.ts` (a module directory on disk), `tar.ts`, `layers.ts` (flattening: whiteouts, opaque directories, hard links, later layers win), `oci.ts` (layout and archive reading), `cli.ts`.
 

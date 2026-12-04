@@ -9,6 +9,7 @@ import { createBootDisk } from "../bootfile.ts";
 import type { BootfileOptions } from "../bootfile.ts";
 import type { BootArch } from "../arch.ts";
 import { ARCHES } from "../arch.ts";
+import { readBundle } from "../bundle.ts";
 import { BootfileError } from "../errors.ts";
 import { readModuleDir } from "./modules.ts";
 import { readImage } from "./oci.ts";
@@ -18,7 +19,10 @@ const HELP = `oci-bootfile: write a bootable UEFI disk image from an OCI image, 
 usage: oci-bootfile <image> --kernel <file> -o <disk.img> [options]
 
   <image>              an OCI image layout directory, or a tar archive from docker save, podman save or an OCI archive
-  --kernel <file>      Linux kernel built with the EFI stub (required)
+  --bundle <file>      a kernel bundle (the archive the publish-bundle workflow makes): its kernel, boot loader, busybox and module directory are used, after every file has been
+                       checked against the bundle's manifest. Instead of --kernel, --loader, --busybox and --modules (the architecture is the bundle's, or --arch for a bundle that has both)
+  --bundle-sha256 <hex>  the sha256 the bundle file must have (for example the OCI layer digest it was published with)
+  --kernel <file>      Linux kernel built with the EFI stub (required without --bundle)
   --loader <file>      systemd-boot EFI binary for the target (required for --method loader, the default)
   --busybox <file>     static busybox for the target; without it the image's program is the init process
   --modules <dir>      the kernel's module directory (/lib/modules/<release>, with modules.dep): its drivers go into the initramfs
@@ -53,6 +57,7 @@ async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      bundle: { type: "string" }, "bundle-sha256": { type: "string" },
       kernel: { type: "string" }, loader: { type: "string" }, busybox: { type: "string" }, arch: { type: "string" }, output: { type: "string", short: "o" },
       method: { type: "string" }, console: { type: "string", multiple: true }, command: { type: "string" }, env: { type: "string", multiple: true }, user: { type: "string" },
       workdir: { type: "string" }, hostname: { type: "string" }, network: { type: "string" }, "on-exit": { type: "string" }, "extra-cmdline": { type: "string" },
@@ -64,14 +69,22 @@ async function main(): Promise<void> {
   if (values.help) { process.stdout.write(HELP); return; }
   const fail = (msg: string): never => { throw new BootfileError("usage", `${msg}\n\n${HELP}`); };
   if (positionals.length !== 1) fail("give exactly one image (a layout directory or an archive).");
-  if (!values.kernel) fail("--kernel is required.");
+  if (!values.kernel && !values.bundle) fail("--kernel (or --bundle) is required.");
+  if (values.bundle && (values.kernel || values.loader || values.busybox || values.modules)) fail("--bundle brings its own kernel, loader, busybox and modules: do not give --kernel, --loader, --busybox or --modules with it.");
+  if (values["bundle-sha256"] && !values.bundle) fail("--bundle-sha256 needs --bundle.");
   if (!values.output) fail("-o/--output is required.");
   const oneOf = <T extends string>(name: string, v: string | undefined, allowed: readonly T[]): T | undefined => {
     if (v === undefined) return undefined;
     if (!(allowed as readonly string[]).includes(v)) fail(`--${name} must be one of: ${allowed.join(", ")}.`);
     return v as T;
   };
-  const arch = oneOf<BootArch>("arch", values.arch, ["x86_64", "aarch64"]);
+  let arch = oneOf<BootArch>("arch", values.arch, ["x86_64", "aarch64"]);
+  const bundle = values.bundle ? await readBundle(new Uint8Array(await readFile(values.bundle)), values["bundle-sha256"] ? { expectSha256: values["bundle-sha256"] } : {}) : undefined;
+  if (bundle && !arch) {
+    if (bundle.arches.length !== 1) fail(`the bundle serves ${bundle.arches.join(" and ")}: choose one with --arch.`);
+    arch = bundle.arches[0];
+  }
+  const parts = bundle ? bundle.parts(arch!) : undefined;
   const options: BootfileOptions = {};
   if (arch) options.arch = arch;
   const method = oneOf("method", values.method, ["loader", "stub"] as const);
@@ -108,11 +121,11 @@ async function main(): Promise<void> {
   }
 
   const read = async (p: string | undefined): Promise<Uint8Array | undefined> => (p === undefined ? undefined : new Uint8Array(await readFile(p)));
-  const kernel = (await read(values.kernel))!;
-  const loader = await read(values.loader);
-  const busybox = await read(values.busybox);
-  if (!values.modules && (values["load-module"]?.length || values["autoload-module"]?.length)) fail("--load-module and --autoload-module need --modules <dir>.");
-  const modules = values.modules ? await readModuleDir(values.modules) : undefined;
+  const kernel = parts ? parts.kernel : (await read(values.kernel))!;
+  const loader = parts ? parts.loader : await read(values.loader);
+  const busybox = parts ? parts.busybox : await read(values.busybox);
+  if (!values.modules && !parts && (values["load-module"]?.length || values["autoload-module"]?.length)) fail("--load-module and --autoload-module need --modules <dir>.");
+  const modules = parts ? parts.modules : values.modules ? await readModuleDir(values.modules) : undefined;
   if (modules) options.modules = { ...(values["load-module"]?.length ? { load: values["load-module"] } : {}), ...(values["autoload-module"]?.length ? { autoload: values["autoload-module"] } : {}), defaults: !values["no-default-modules"] };
 
   const image = await readImage(positionals[0]!, arch ? { architecture: ARCHES[arch].oci } : {});

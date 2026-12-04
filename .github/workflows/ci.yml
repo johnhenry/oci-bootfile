@@ -28,7 +28,19 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
-      - run: npm test
+      - name: unit tests, in a temporary directory of their own that must be empty afterwards
+        run: |
+          scratch=$(mktemp -d)
+          TMPDIR="$scratch" npm test
+          # node-compile-cache is Node's own module cache, made in TMPDIR by the runtime (not by a test); anything else is a leak
+          left=$(ls -A "$scratch" | grep -v '^node-compile-cache$' || true)
+          if [ -n "$left" ]; then
+            echo "the suite left these behind in the temporary directory:"
+            ls -lA "$scratch"
+            exit 1
+          fi
+          echo "the temporary directory the suite ran in holds nothing the tests made (Node's own compile cache is not counted)" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf "$scratch"
 
   depmod-compare:
     name: TypeScript depmod against depmod -b (Debian amd64, cloud amd64 and arm64 kernels)

@@ -15,5 +15,7 @@ export type { BootArch } from "./arch.ts";
 export { planModules, parseModules, loadOrder, moduleName, DEFAULT_NIC_MODULES, DEFAULT_STORAGE_MODULES } from "./modules.ts";
 export type { ModulePlan, ModuleRequest, ModuleSource, ModuleTree } from "./modules.ts";
 export { xzDecode, isXz } from "./xz.ts";
+export { BUNDLE_SCHEMA, readBundle, parseBundleManifest, untarFiles, sha256Hex } from "./bundle.ts";
+export type { Bundle, BundleArch, BundleFile, BundleFileRole, BundleManifest, BundlePackage, BundleParts } from "./bundle.ts";
 export { depmod, readModinfo } from "./depmod.ts";
 export type { DepmodOptions, DepmodResult, ModInfo, ModuleFile } from "./depmod.ts";
