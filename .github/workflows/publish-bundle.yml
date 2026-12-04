@@ -1,0 +1,352 @@
+name: publish-bundle
+
+# The kernel bundle: one archive per architecture (x86_64, aarch64) with a kernel, systemd-boot, a static busybox and a reduced kernel module tree, all taken from the Debian packages
+# bundle/pins.json names, with a manifest that lists every file's size, sha256, package and licence. The format is described in the README ("The kernel bundle").
+#
+#   pull requests that touch the bundle's files: assemble both archives, check them, boot a disk made from each in QEMU. Nothing is published.
+#   run by hand with publish=true, from main only: the same, then publish. A tag bundle-v<version> does the same and publishes that version.
+#   run by hand with publish=false (the default): the same as a pull request.
+#
+# Publishing is: an OCI artifact ghcr.io/johnhenry/oci-bootfile-bundle:<version>-<arch> for each architecture (pushed with oras, whose version and checksum are pinned below) and a release
+# bundle-v<version> with both archives and SHA256SUMS. A version is published once: if its release or either tag exists, the job stops. The bundle is not signed.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/publish-bundle.yml"
+      - "bundle/**"
+      - "scripts/**"
+      - "src/bundle.ts"
+      - "src/modules.ts"
+      - "src/depmod.ts"
+      - "src/xz.ts"
+      - "src/node/cli.ts"
+  push:
+    tags: ["bundle-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "bundle version, for example 2026.12.1"
+        type: string
+        default: "2026.12.1"
+      publish:
+        description: "publish the bundle (only from main); otherwise assemble and boot it and stop"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failing command on the left of a pipe stops the step
+
+concurrency:
+  group: publish-bundle-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # alpine:3.23, the multi-architecture index, pinned by digest (the same image the boot jobs of ci.yml use)
+  ALPINE_REF: docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+  # oras, the tool that pushes the OCI artifact: version and the sha256 of its linux/amd64 archive (from the release's own oras_1.4.0_checksums.txt)
+  ORAS_VERSION: "1.4.0"
+  ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+  BUNDLE_REPOSITORY: ghcr.io/johnhenry/oci-bootfile-bundle
+  BUNDLE_ARTIFACT_TYPE: application/vnd.johnhenry.bootfile-bundle.v1
+  BUNDLE_LAYER_TYPE: application/vnd.johnhenry.bootfile-bundle.v1.tar
+
+jobs:
+  plan:
+    name: version and whether to publish
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.p.outputs.version }}
+      publish: ${{ steps.p.outputs.publish }}
+    steps:
+      - id: p
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          publish=false
+          case "$GITHUB_REF" in
+            refs/tags/bundle-v*) version=${GITHUB_REF_NAME#bundle-v}; publish=true;;
+            *) version=${INPUT_VERSION:-2026.12.1}
+               if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$INPUT_PUBLISH" = true ]; then
+                 if [ "$GITHUB_REF" != refs/heads/main ]; then echo "::error::publish=true is only accepted from main (this run is on $GITHUB_REF)"; exit 1; fi
+                 publish=true
+               fi;;
+          esac
+          case "$version" in *[!0-9A-Za-z._+-]*|"") echo "::error::the version '$version' is not a plain version such as 2026.12.1"; exit 1;; esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "bundle version $version, publish: $publish" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  assemble:
+    name: assemble the ${{ matrix.arch }} bundle
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, deb: amd64 }
+          - { arch: aarch64, deb: arm64 }
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: tools (depmod comes from kmod; the packages are unpacked with dpkg-deb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends kmod jq
+          { echo '### Tools'; dpkg-query -W kmod dpkg jq; depmod --version; node --version; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: cache the downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/pins/debs
+          key: bundle-debs-${{ matrix.deb }}-${{ hashFiles('bundle/pins.json') }}
+
+      - name: fetch the pinned packages (Debian snapshot, sha256 checked, a mismatch stops the job)
+        run: |
+          mkdir -p .cache/pins/debs
+          bash scripts/fetch-pins.sh ${{ matrix.deb }} .cache/pins | tee -a "$RUNNER_TEMP/fetch.txt"
+          { echo '### Packages (pins.json)'; echo '```'; cat "$RUNNER_TEMP/fetch.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: take the kernel, the loader and busybox (each checked), reduce the module tree, copy the licences
+        run: node scripts/stage-bundle.ts --arch ${{ matrix.arch }} --root .cache/pins --out stage
+
+      - name: "busybox runs here and names the applets the init needs (x86-64 only, this runner cannot run the arm64 one)"
+        if: matrix.arch == 'x86_64'
+        run: |
+          bb=.cache/pins/busybox-static/usr/bin/busybox
+          "$bb" --list | grep -x -e mke2fs -e insmod -e udhcpc | tee /dev/stderr | wc -l | grep -qx 3
+          "$bb" --help | head -1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: the TypeScript depmod's modules.dep and modules.alias against depmod -b on the reduced tree
+        run: |
+          rel=$(ls stage/${{ matrix.arch }}/modules)
+          echo "### The reduced module tree" >> "$GITHUB_STEP_SUMMARY"
+          echo "$(find stage/${{ matrix.arch }}/modules/$rel -name '*.ko' | wc -l) modules, $(du -sk stage/${{ matrix.arch }}/modules/$rel | cut -f1) KiB" | tee -a "$GITHUB_STEP_SUMMARY"
+          node scripts/compare-depmod.ts "stage/${{ matrix.arch }}/modules/$rel"
+
+      - name: make the archive, twice, and check that the two are the same bytes
+        run: |
+          out=out/bootfile-bundle-$VERSION-${{ matrix.arch }}.tar
+          node scripts/make-bundle.mjs --arch ${{ matrix.arch }} --stage stage --pins bundle/pins.json --version "$VERSION" --out "$out"
+          node scripts/make-bundle.mjs --arch ${{ matrix.arch }} --stage stage --pins bundle/pins.json --version "$VERSION" --out "$RUNNER_TEMP/again.tar"
+          cmp "$out" "$RUNNER_TEMP/again.tar"
+          echo "built twice from the same stage: identical" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l out
+
+      - name: read the archive with this repository's own reader
+        run: node scripts/check-bundle.ts out/bootfile-bundle-$VERSION-${{ matrix.arch }}.tar
+
+      - name: the licence of each package, as its copyright file in the archive
+        run: |
+          grep -c . stage/licences/*.copyright
+          cat stage/licences/SOURCES.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+  boot:
+    name: boot a disk made from the ${{ matrix.arch }} bundle (QEMU, ${{ matrix.firmware }})
+    needs: [plan, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, deb: amd64, firmware: OVMF, console: "ttyS0,115200", boot_timeout: 420 }
+          - { arch: aarch64, deb: arm64, firmware: AAVMF, console: "ttyAMA0,115200", boot_timeout: 1500 }
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-${{ matrix.arch }}
+          path: out
+
+      - name: install QEMU, the firmware and checking tools
+        run: |
+          sudo apt-get update
+          if [ ${{ matrix.arch }} = x86_64 ]; then
+            sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf skopeo gdisk jq e2fsprogs
+            if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+            ls -l /dev/kvm || echo "no /dev/kvm: QEMU will use software emulation"
+            dpkg-query -W qemu-system-x86 ovmf skopeo | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu skopeo gdisk jq e2fsprogs
+            dpkg-query -W qemu-system-arm qemu-efi-aarch64 skopeo | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: the image (alpine, by digest) as an OCI layout
+        run: |
+          mkdir -p work logs
+          skopeo copy --override-os linux --override-arch ${{ matrix.deb }} "docker://$ALPINE_REF" oci:work/alpine-oci:3.23
+
+      - name: "read the bundle again, then make the disk from it with the command line tool (--bundle takes the kernel, loader, busybox and modules from it)"
+        run: |
+          bundle=out/bootfile-bundle-$VERSION-${{ matrix.arch }}.tar
+          node scripts/check-bundle.ts "$bundle"
+          sha=$(sha256sum "$bundle" | cut -d' ' -f1)
+          TOKEN=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          NETTOKEN=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "NETTOKEN=$NETTOKEN" >> "$GITHUB_ENV"
+          SCRIPT="echo BOOTFILE-BUNDLE-BEGIN; ip -4 addr show; echo BOOTFILE-NET-FETCH \$(wget -q -T 15 -O - http://10.0.2.2:8000/probe.txt); grep -E ' /var/lib/bootdata ' /proc/mounts; f=/var/lib/bootdata/token; if [ -f \$f ]; then echo BOOTFILE-DATA-READ \$(cat \$f); else echo BOOTFILE-DATA-WRITE; echo $TOKEN > \$f; fi; sync; echo BOOTFILE-BUNDLE-END"
+          CMD=$(jq -cn --arg s "$SCRIPT" '["sh","-c",$s]')
+          node src/node/cli.ts work/alpine-oci --bundle "$bundle" --bundle-sha256 "$sha" \
+            --console ${{ matrix.console }} --on-exit poweroff --data 64M --volume /var/lib/bootdata --plan \
+            --command "$CMD" -o work/disk.img 2> logs/build.txt || { cat logs/build.txt; exit 1; }
+          cat logs/build.txt
+          # the bundle's own modules.dep and modules.alias are used, not the TypeScript depmod at disk-build time
+          if grep -q 'no modules.dep was given' logs/build.txt; then echo "the disk was built without the bundle's modules.dep"; exit 1; fi
+          sgdisk -v work/disk.img | tee logs/sgdisk.txt
+          grep -q 'No problems found' logs/sgdisk.txt
+          mkdir -p work/www
+          echo "$NETTOKEN" > work/www/probe.txt
+
+      - name: a web server on the runner, for the guest to fetch from (10.0.2.2 is the runner as the guest sees it)
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory work/www > logs/httpd.log 2>&1 &
+          echo $! > work/httpd.pid
+          for i in 1 2 3 4 5; do curl -fsS http://127.0.0.1:8000/probe.txt && break; sleep 1; done
+
+      - name: "boot 1: the data partition is empty (made on first boot), the network card gets a lease, the guest fetches from the runner and writes the token"
+        run: |
+          rc=0; ci/qemu-boot.sh ${{ matrix.arch }} work/disk.img logs/boot1.log ${{ matrix.boot_timeout }} -nic user,model=virtio-net-pci || rc=$?
+          ci/expect.sh logs/boot1.log 'loaded module virtio_net\.ko' 'loaded module virtio_blk\.ko' 'lease: address 10\.0\.2\.15 on ' 'inet 10\.0\.2\.15' "BOOTFILE-NET-FETCH $NETTOKEN" \
+            'is empty: making an ext2 file system on it \(first boot\)' '/dev/vda2 /var/lib/bootdata ext[234] ' '^BOOTFILE-DATA-WRITE$' '!^BOOTFILE-DATA-READ' 'powering off'
+          test "$rc" = 0
+
+      - name: "boot 2: the same disk file again (a restart): the data partition is mounted, not formatted, and holds the token; the lease and the fetch work again"
+        run: |
+          rc=0; ci/qemu-boot.sh ${{ matrix.arch }} work/disk.img logs/boot2.log ${{ matrix.boot_timeout }} -nic user,model=virtio-net-pci || rc=$?
+          ci/expect.sh logs/boot2.log 'lease: address 10\.0\.2\.15 on ' "BOOTFILE-NET-FETCH $NETTOKEN" 'mounted, it already holds a file system' '!making an ext2 file system' "^BOOTFILE-DATA-READ $TOKEN$" '!^BOOTFILE-DATA-WRITE' 'powering off'
+          test "$rc" = 0
+
+      - name: "boot 3 (x86-64): the same file with an e1000 card, and through NVMe (the other drivers of the reduced tree, from the bundle's modules)"
+        if: matrix.arch == 'x86_64'
+        run: |
+          status=0
+          rc=0; ci/qemu-boot.sh x86_64 work/disk.img logs/boot3-e1000.log 300 -nic user,model=e1000 || rc=$?
+          ci/expect.sh logs/boot3-e1000.log 'loaded module e1000\.ko' 'lease: address 10\.0\.2\.15 on ' "BOOTFILE-NET-FETCH $NETTOKEN" "^BOOTFILE-DATA-READ $TOKEN$" || status=1
+          test "$rc" = 0 || status=1
+          rc=0; DISK_BUS=nvme ci/qemu-boot.sh x86_64 work/disk.img logs/boot3-nvme.log 300 -nic user,model=virtio-net-pci || rc=$?
+          ci/expect.sh logs/boot3-nvme.log 'loaded module nvme\.ko' '/dev/nvme0n1p2 /var/lib/bootdata' "^BOOTFILE-DATA-READ $TOKEN$" || status=1
+          test "$rc" = 0 || status=1
+          exit $status
+
+      - name: stop the web server, and look at the data partition from outside the guest
+        if: ${{ always() }}
+        run: |
+          kill "$(cat work/httpd.pid)" || true
+          start=$(sgdisk -i 2 work/disk.img | sed -n 's/^First sector: \([0-9]*\).*/\1/p'); count=$(sgdisk -i 2 work/disk.img | sed -n 's/^Partition size: \([0-9]*\) sectors.*/\1/p')
+          dd if=work/disk.img of=work/data.img bs=512 skip="$start" count="$count" status=none
+          e2fsck -fn work/data.img | tee logs/e2fsck.txt
+          debugfs -R "cat /volumes/var/lib/bootdata/token" work/data.img 2>/dev/null | tee logs/token.txt
+          grep -q "$TOKEN" logs/token.txt && echo "EVIDENCE: the token the guest wrote is in the data partition's file system" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the serial logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-boot-${{ matrix.arch }}-logs
+          path: logs/
+          if-no-files-found: warn
+
+  publish:
+    name: publish
+    if: needs.plan.outputs.publish == 'true'
+    needs: [plan, assemble, boot]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-x86_64
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-aarch64
+          path: out
+
+      - name: oras ${{ env.ORAS_VERSION }}, checked against its published checksum
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/oras.tar.gz" "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  $RUNNER_TEMP/oras.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/oras-bin"
+          tar -xzf "$RUNNER_TEMP/oras.tar.gz" -C "$RUNNER_TEMP/oras-bin" oras
+          echo "$RUNNER_TEMP/oras-bin" >> "$GITHUB_PATH"
+
+      - name: this version has not been published before
+        run: |
+          if gh release view "bundle-v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo "::error::the release bundle-v$VERSION exists already"; exit 1; fi
+          echo "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in x86_64 aarch64; do
+            if oras manifest fetch "$BUNDLE_REPOSITORY:$VERSION-$arch" > /dev/null 2>&1; then echo "::error::$BUNDLE_REPOSITORY:$VERSION-$arch exists already: a version is published once"; exit 1; fi
+          done
+          oras version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: push each archive as an OCI artifact, and read back what the registry holds
+        run: |
+          cd out
+          echo "### Published artifacts (version $VERSION)" >> "$GITHUB_STEP_SUMMARY"
+          for arch in x86_64 aarch64; do
+            f=bootfile-bundle-$VERSION-$arch.tar
+            ref=$BUNDLE_REPOSITORY:$VERSION-$arch
+            oras push "$ref" --artifact-type "$BUNDLE_ARTIFACT_TYPE" \
+              --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --annotation "org.opencontainers.image.description=Kernel bundle $VERSION for $arch: a kernel, systemd-boot, busybox and a reduced kernel module tree, from Debian packages" \
+              "$f:$BUNDLE_LAYER_TYPE"
+            oras manifest fetch "$ref" > "$RUNNER_TEMP/manifest-$arch.json"
+            want_digest=sha256:$(sha256sum "$f" | cut -d' ' -f1); want_size=$(stat -c %s "$f")
+            jq -e --arg t "$BUNDLE_ARTIFACT_TYPE" --arg l "$BUNDLE_LAYER_TYPE" --arg d "$want_digest" --argjson s "$want_size" \
+              '.artifactType == $t and (.layers | length) == 1 and .layers[0].mediaType == $l and .layers[0].digest == $d and .layers[0].size == $s' "$RUNNER_TEMP/manifest-$arch.json"
+            mdigest=$(oras manifest fetch --descriptor "$ref" | jq -r .digest)
+            echo "- \`$ref\`: layer \`$want_digest\`, $want_size bytes (the registry's manifest says the same); manifest \`$mdigest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "pin $arch: { ref: \"$ref\", layerDigest: \"$want_digest\", layerSize: $want_size }" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: can the packages be pulled without logging in? (a new package is private until its owner makes it public)
+        run: |
+          for arch in x86_64 aarch64; do
+            token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:johnhenry/oci-bootfile-bundle:pull" | jq -r .token || true)
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' "https://ghcr.io/v2/johnhenry/oci-bootfile-bundle/manifests/$VERSION-$arch")
+            echo "- anonymous pull of $VERSION-$arch: HTTP $code" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "$code" = 200 ] || echo "::warning::the package is not public yet (HTTP $code for an anonymous pull): its owner has to change its visibility to public in the package settings"
+          done
+
+      - name: the release, with both archives and SHA256SUMS
+        run: |
+          cd out
+          sha256sum bootfile-bundle-$VERSION-x86_64.tar bootfile-bundle-$VERSION-aarch64.tar > SHA256SUMS
+          cat SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum -c SHA256SUMS
+          notes="Kernel bundle $VERSION, one archive per architecture. Each holds a Debian kernel (6.12.117), systemd-boot, a static busybox and a reduced kernel module tree, with a manifest.json (schema oci-bootfile.bundle/1) that lists every file with its size, sha256, source package and licence. SHA256SUMS lists the archives. The same archives are published as OCI artifacts at $BUNDLE_REPOSITORY:$VERSION-x86_64 and $BUNDLE_REPOSITORY:$VERSION-aarch64. The bundle is not signed. How a bundle is made and read: the README, section \"The kernel bundle\"."
+          gh release create "bundle-v$VERSION" bootfile-bundle-$VERSION-x86_64.tar bootfile-bundle-$VERSION-aarch64.tar SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Kernel bundle $VERSION" --notes "$notes"
+          echo "release: https://github.com/$GITHUB_REPOSITORY/releases/tag/bundle-v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
